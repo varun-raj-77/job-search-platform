@@ -1,0 +1,86 @@
+# Daily job-link generator config.
+sources:
+  free_ats: true
+  remotive: true
+  arbeitnow: true
+  remoteok: true
+  jobicy: true
+  themuse: true
+  weworkremotely: true
+  github_lists: true
+  brave_search: false
+  serpapi: true
+  bing_search: false
+  google_cse: false
+  apify: false
+  rapidapi: true
+  job_posting_feed: false
+  adzuna: false
+
+discovery:
+  enabled: true
+  providers:
+    serpapi: false
+    google_custom_search: false
+    bing: false
+    brave: false
+  queries_per_keyword: 5
+  max_discovered_urls: 500
+
+html:
+  mode: cards
+  show_only_clean_fields: true
+
+debug:
+  export_debug_files: true
+
+keywords:
+  - Frontend Developer
+  - Frontend Engineer
+  - Front End Developer
+  - Front End Engineer
+  - React Developer
+  - React Engineer
+  - UI Developer
+  - UI Engineer
+  - Web Developer
+  - JavaScript Developer
+  - TypeScript Developer
+  - Software Developer
+  - Software Engineer
+  - Full Stack Developer
+  - W2 Contract React Developer
+  - W2 Contract Frontend Developer
+
+excluded_keywords:
+  - unpaid
+  - volunteer
+  - commission-only
+  - C2C only
+  - clearance required
+  - senior
+  - staff
+  - principal
+  - lead
+  - manager
+  - director
+  - backend
+  - infrastructure
+  - data engineer
+  - ml engineer
+  - ai engineer
+  - devops
+  - sre
+  - security
+  - embedded
+  - firmware
+  - salesforce
+  - sap
+  - servicenow
+
+target_result_count: 150
+include_contract: true
+include_unknown_employment_type: true
+include_unknown_posted_date: true
+exclude_senior_roles: true
+exclude_c2c_only: true
