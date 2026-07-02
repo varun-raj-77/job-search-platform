@@ -37,6 +37,8 @@ class JobPosting:
     employer_category: str = "Unknown"
     opt_practicality: str = "Unknown"
     match_quality: str = "Unknown"
+    source_quality: str = "Unknown"
+    sponsor_signal: str = "Unknown"
     reason_included: str = ""
     risk_flags: str = ""
 

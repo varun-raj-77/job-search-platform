@@ -87,7 +87,7 @@ sources:
 discovery:
   enabled: true
   providers:
-    serpapi: false
+    serpapi: true
     google_custom_search: false
     bing: false
     brave: false
@@ -110,6 +110,11 @@ SERPAPI_ENDPOINT=https://serpapi.com/search.json
 SERPAPI_MAX_CALLS=20
 SERPAPI_MAX_PAGES=2
 SERPAPI_COST_PER_CALL=
+DISCOVERY_ENABLED=true
+DISCOVERY_PROVIDER=serpapi
+DISCOVERY_MAX_QUERIES=60
+DISCOVERY_MAX_RESULTS_PER_QUERY=10
+DISCOVERY_MAX_URLS=300
 BING_SEARCH_API_KEY=
 GOOGLE_CSE_API_KEY=
 GOOGLE_CSE_ID=

@@ -1,26 +1,43 @@
 # Daily job-link generator config.
 sources:
   free_ats: true
-  remotive: true
-  arbeitnow: true
-  remoteok: true
-  jobicy: true
-  themuse: true
-  weworkremotely: true
-  github_lists: true
+  greenhouse: true
+  ashby: true
+  smartrecruiters: true
+  brightdata_linkedin_jobs: true
+  lever: false
+  workday: false
+  icims: false
+  company_pages: false
+  staffing_pages: false
+  bamboohr: false
+  breezyhr: false
+  workable: false
+  recruitee: false
+  jazzhr: false
+  jobvite: false
+  remotive: false
+  arbeitnow: false
+  remoteok: false
+  jobicy: false
+  themuse: false
+  weworkremotely: false
+  github_lists: false
   brave_search: false
-  serpapi: true
+  serpapi: false
+  brightdata: false
   bing_search: false
   google_cse: false
   apify: false
-  rapidapi: true
+  rapidapi: false
   job_posting_feed: false
   adzuna: false
 
 discovery:
-  enabled: true
+  enabled: false
   providers:
     serpapi: false
+    brightdata: false
     google_custom_search: false
     bing: false
     brave: false

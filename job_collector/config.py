@@ -70,6 +70,7 @@ class DiscoverySettings:
     providers: dict[str, bool] = field(
         default_factory=lambda: {
             "serpapi": False,
+            "brightdata": False,
             "google_custom_search": False,
             "bing": False,
             "brave": False,
@@ -160,6 +161,7 @@ def load_settings(path: str | Path = "config.yaml") -> CollectorSettings:
     provider_toggles = {
         "brave": source_toggles.get("brave_search", False),
         "serpapi": source_toggles.get("serpapi", False),
+        "brightdata": source_toggles.get("brightdata", False),
         "bing": source_toggles.get("bing_search", False),
         "google_custom_search": source_toggles.get("google_cse", False),
     }

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional
 
 from .cache import SQLiteCache
+from .filters import visible_page_rejection_reason
+from .utils import strip_html
 
 
 @dataclass
@@ -17,6 +19,12 @@ class HttpResponse:
     url: str
     status_code: int
     text: str
+
+
+@dataclass
+class LinkInspection:
+    reachable: bool
+    rejection_reason: str = ""
 
 
 class HttpRequestError(RuntimeError):
@@ -106,16 +114,27 @@ class HttpClient:
         raise HttpRequestError(f"Failed to POST {url}: {last_error}") from last_error
 
     def is_reachable(self, url: str) -> bool:
+        return self.inspect_link(url).reachable
+
+    def inspect_link(self, url: str) -> LinkInspection:
         try:
-            self.get(url, accept_status=(200, 201, 202, 204, 301, 302, 303, 307, 308), cache_ttl_seconds=86400)
-            return True
+            response = self.get(
+                url,
+                accept_status=(200, 201, 202, 204, 301, 302, 303, 307, 308),
+                cache_ttl_seconds=86400,
+            )
+            page_text = strip_html(response.text[:500_000])
+            reason = visible_page_rejection_reason(page_text)
+            if reason:
+                return LinkInspection(False, reason)
+            return LinkInspection(True)
         except HttpRequestError as exc:
             if exc.status_code in {401, 403, 405, 429}:
                 self.logger.debug("Treating protected-but-existing link as reachable: %s", url)
-                return True
-            return False
+                return LinkInspection(True)
+            return LinkInspection(False, "link verification")
         except Exception:
-            return False
+            return LinkInspection(False, "link verification")
 
     def get(
         self,

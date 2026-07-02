@@ -20,14 +20,25 @@ from .export import (
     debug_paths,
     default_html_path,
     export_csv,
+    export_discovery_report,
     export_html,
     export_raw_debug,
     export_rejected_debug,
+    export_stale_freshness_debug,
 )
 from .filters import dedupe_key, evaluate_job, matches_recoverable_title
 from .fuzzy_dedupe import is_fuzzy_duplicate
 from .http import HttpClient
+from .matcher import (
+    export_all_matched_candidates_debug,
+    export_matched_jobs,
+    export_score_breakdown,
+    match_jobs,
+    sort_matches_for_html,
+)
+from .memory import JobMemory, export_seen_jobs
 from .models import JobPosting
+from .resume import load_resume_profiles
 from .sources import SourceAdapter, SourceContext, discover_source_adapters
 from .utils import now_utc
 
@@ -46,10 +57,18 @@ class FilterStats:
     removed_by_excluded_keywords: int = 0
     removed_by_c2c: int = 0
     removed_by_missing_apply_link: int = 0
+    removed_by_visible_staleness: int = 0
+    removed_by_citizenship_required: int = 0
+    removed_by_clearance_required: int = 0
     removed_by_duplicate_history: int = 0
     fuzzy_duplicates_removed: int = 0
     recovered_jobs_count: int = 0
     recovered_title_patterns: dict[str, int] = field(default_factory=dict)
+    high_quality_sources_count: int = 0
+    aggregator_excluded_count: int = 0
+    low_quality_filler_count: int = 0
+    final_visible_jobs_count: int = 0
+    reason_if_under_60: str = ""
     career_pages_indexed: int = 0
     career_pages_crawled: int = 0
     provider_counts: dict[str, int] | None = None
@@ -74,6 +93,12 @@ class FilterStats:
             self.removed_by_excluded_keywords += 1
         elif reason == "C2C-only":
             self.removed_by_c2c += 1
+        elif reason == "stale_visible_posting":
+            self.removed_by_visible_staleness += 1
+        elif reason == "citizenship_required":
+            self.removed_by_citizenship_required += 1
+        elif reason == "clearance_required":
+            self.removed_by_clearance_required += 1
         elif reason in {"missing apply link", "missing company/title"}:
             self.removed_by_missing_apply_link += 1
 
@@ -99,11 +124,31 @@ class RunSummary:
     removed_by_excluded_keywords: int = 0
     removed_by_c2c: int = 0
     removed_by_missing_apply_link: int = 0
+    removed_by_visible_staleness: int = 0
+    removed_by_citizenship_required: int = 0
+    removed_by_clearance_required: int = 0
     link_failures_removed: int = 0
     removed_by_duplicate_history: int = 0
     fuzzy_duplicates_removed: int = 0
     recovered_jobs_count: int = 0
     recovered_title_patterns: dict[str, int] = field(default_factory=dict)
+    high_quality_sources_count: int = 0
+    aggregator_excluded_count: int = 0
+    low_quality_filler_count: int = 0
+    final_visible_jobs_count: int = 0
+    reason_if_under_60: str = ""
+    discovery_urls_found: int = 0
+    discovery_urls_parsed: int = 0
+    linkedin_urls_found: int = 0
+    ats_urls_found: int = 0
+    company_career_urls_found: int = 0
+    aggregator_urls_rejected: int = 0
+    brightdata_urls_found: int = 0
+    serpapi_urls_found: int = 0
+    merged_urls: int = 0
+    deduplicated_urls: int = 0
+    reason_if_under_50: str = ""
+    source_quality_counts: dict[str, int] = field(default_factory=dict)
     career_pages_indexed: int = 0
     career_pages_crawled: int = 0
     provider_counts: dict[str, int] = field(default_factory=dict)
@@ -112,6 +157,21 @@ class RunSummary:
     match_counts: dict[str, int] = field(default_factory=dict)
     top_rejection_reasons: dict[str, int] = field(default_factory=dict)
     booster_message: str = ""
+    new_jobs_exported: int = 0
+    seen_unapplied_exported: int = 0
+    previously_seen_hidden: int = 0
+    applied_hidden: int = 0
+    skipped_hidden: int = 0
+    linkedin_jobs_used: int = 0
+    career_ats_jobs_used: int = 0
+    apply_count: int = 0
+    maybe_count: int = 0
+    resume_a_count: int = 0
+    resume_b_count: int = 0
+    opt_high_count: int = 0
+    opt_medium_count: int = 0
+    opt_low_count: int = 0
+    opt_reject_count: int = 0
     discovery_report: DiscoveryReport | None = None
 
     def lines(self) -> list[str]:
@@ -143,6 +203,12 @@ class RunResult:
     run_summary_path: Path
     bucket_summary_path: Path
     rejected_title_audit_path: Path
+    matched_jobs_path: Path
+    score_breakdown_path: Path
+    all_matched_candidates_debug_path: Path
+    seen_jobs_path: Path
+    stale_freshness_debug_path: Path
+    discovery_report_path: Path
 
 
 def build_adapters(
@@ -193,6 +259,7 @@ FREE_ATS_SOURCES = {
 PAID_OR_OPTIONAL_SOURCES = {
     "adzuna",
     "apify",
+    "brightdata_linkedin_jobs",
     "serpapi",
     "job_posting_feed",
     "rapidapi",
@@ -255,6 +322,7 @@ class JobCollector:
         html_output: str | None = None,
         sources: Iterable[str] | None = None,
         include_seen: bool = False,
+        new_only: bool = False,
         refresh_index: bool = False,
         max_career_pages: int | None = None,
     ) -> RunResult:
@@ -282,25 +350,81 @@ class JobCollector:
                 break
             self.logger.info("Only found %s/%s job(s); expanding search window", len(filtered_jobs), limit)
 
-        csv_path = export_csv(final_jobs, output)
-        html_path = export_html(final_jobs, html_output or default_html_path(output))
+        resume_profiles = load_resume_profiles(
+            resume_a_path=self.env.get("RESUME_A_PATH", ""),
+            resume_b_path=self.env.get("RESUME_B_PATH", ""),
+        )
+        match_results = match_jobs(final_jobs, resume_profiles)
+        memory = JobMemory(self.cache)
+        memory_split = memory.split(match_results, new_only=new_only and not include_seen)
+        new_ranked = sort_matches_for_html(memory_split.new_matches)
+        seen_unapplied_ranked = sort_matches_for_html([match for match, _reason in memory_split.seen_unapplied_matches])
+        ranked_matches = self._quality_gate_matches(new_ranked, seen_unapplied_ranked, limit, final_stats)
+        all_matched_candidates_debug_path = Path(output).with_name("all_matched_candidates_debug.csv")
+        export_all_matched_candidates_debug(
+            match_results,
+            all_matched_candidates_debug_path,
+            self._match_hidden_reasons(match_results, memory_split, ranked_matches),
+        )
+        memory.record_exported(ranked_matches)
+        memory.touch_hidden(memory_split.seen_matches)
+        matched_jobs_path = Path(output).with_name("matched_jobs.csv")
+        export_matched_jobs(ranked_matches, matched_jobs_path)
+        score_breakdown_path = Path(output).with_name("score_breakdown.csv")
+        export_score_breakdown(ranked_matches, score_breakdown_path)
+        exported_jobs = [match.job for match in ranked_matches]
+        csv_path = export_csv(exported_jobs, output)
+        html_path = export_html(
+            exported_jobs,
+            html_output or default_html_path(output),
+            matched_rows=[match.csv_row() for match in ranked_matches],
+        )
         raw_debug_path, rejected_debug_path = debug_paths(output)
         export_raw_debug([enrich_job(job) for job in final_raw_jobs], raw_debug_path)
         export_rejected_debug(final_rejected_rows, rejected_debug_path)
+        stale_freshness_debug_path = Path(output).with_name("stale_freshness_debug.csv")
+        export_stale_freshness_debug(final_rejected_rows, stale_freshness_debug_path)
+        seen_jobs_path = Path(output).with_name("seen_jobs.csv")
+        export_seen_jobs(memory_split.seen_matches, seen_jobs_path)
+        discovery_report_path = Path(output).with_name("discovery_report.csv")
+        export_discovery_report(final_discovery_report.rows, discovery_report_path)
         rejected_title_audit_path = Path(output).with_name("rejected_title_audit.csv")
         export_rejected_title_audit(final_rejected_rows, rejected_title_audit_path)
-        self.cache.record_jobs([(dedupe_key(job), job.source) for job in final_jobs])
-        summary = self._summary(final_jobs, final_stats, final_label, final_discovery_report)
+        self.cache.record_jobs([(dedupe_key(job), job.source) for job in exported_jobs])
+        summary = self._summary(exported_jobs, final_stats, final_label, final_discovery_report)
         summary.career_pages_indexed = self.cache.career_page_count()
         summary.career_pages_crawled = self._career_pages_crawled(final_raw_jobs)
-        summary.booster_message = self._booster_message(len(final_jobs), limit)
+        summary.booster_message = self._booster_message(len(exported_jobs), limit)
+        summary.discovery_urls_found = final_discovery_report.urls_discovered
+        summary.discovery_urls_parsed = final_discovery_report.urls_successfully_parsed
+        summary.linkedin_urls_found = final_discovery_report.linkedin_urls_found
+        summary.ats_urls_found = final_discovery_report.ats_urls_found
+        summary.company_career_urls_found = final_discovery_report.company_career_urls_found
+        summary.aggregator_urls_rejected = final_discovery_report.aggregator_urls_rejected
+        summary.brightdata_urls_found = final_discovery_report.brightdata_urls_found
+        summary.serpapi_urls_found = final_discovery_report.serpapi_urls_found
+        summary.merged_urls = final_discovery_report.merged_urls
+        summary.deduplicated_urls = final_discovery_report.deduplicated_urls
+        if len(exported_jobs) < 50:
+            summary.reason_if_under_50 = (
+                final_stats.reason_if_under_60
+                or f"Only {len(exported_jobs)} Apply/Maybe jobs passed discovery, source quality, freshness, link, and role filters."
+            )
+        exported_ids = {id(match) for match in ranked_matches}
+        new_ids = {id(match) for match in new_ranked}
+        summary.new_jobs_exported = sum(1 for match in ranked_matches if id(match) in new_ids)
+        summary.seen_unapplied_exported = sum(1 for match in ranked_matches if id(match) in exported_ids and id(match) not in new_ids)
+        summary.previously_seen_hidden = memory_split.previously_seen_hidden
+        summary.applied_hidden = memory_split.applied_hidden
+        summary.skipped_hidden = memory_split.skipped_hidden
+        self._attach_production_counts(summary, ranked_matches)
         run_summary_path = Path(output).with_name("run_summary.json")
         bucket_summary_path = Path(output).with_name("bucket_summary.json")
         self._export_run_summary(summary, run_summary_path)
         self._export_bucket_summary(final_stats.bucket_summary, bucket_summary_path)
-        self.logger.info("Wrote %s job(s) to %s and %s", len(final_jobs), csv_path, html_path)
+        self.logger.info("Wrote %s new job(s) to %s and %s", len(exported_jobs), csv_path, html_path)
         return RunResult(
-            final_jobs,
+            exported_jobs,
             csv_path,
             html_path,
             summary,
@@ -311,6 +435,12 @@ class JobCollector:
             run_summary_path,
             bucket_summary_path,
             rejected_title_audit_path,
+            matched_jobs_path,
+            score_breakdown_path,
+            all_matched_candidates_debug_path,
+            seen_jobs_path,
+            stale_freshness_debug_path,
+            discovery_report_path,
         )
 
     def collect(
@@ -502,6 +632,76 @@ class JobCollector:
         stats.recovered_title_patterns = dict(counter.most_common(20))
 
     @staticmethod
+    def _quality_gate_matches(
+        new_ranked: list,
+        seen_unapplied_ranked: list,
+        limit: int,
+        stats: FilterStats,
+    ) -> list:
+        eligible = [match for match in new_ranked if match.decision != "Skip"]
+        eligible.extend(match for match in seen_unapplied_ranked if match.decision != "Skip")
+        quality_floor = min(35, limit)
+        non_low = [match for match in eligible if match.job.source_quality != "Low"]
+        low = [match for match in eligible if match.job.source_quality == "Low"]
+
+        if len(non_low) >= quality_floor:
+            selected = non_low[:limit]
+            selected_ids = {id(match) for match in selected}
+            stats.aggregator_excluded_count = sum(1 for match in low if id(match) not in selected_ids)
+            stats.low_quality_filler_count = 0
+        else:
+            filler = low[: max(limit - len(non_low), 0)]
+            selected = (non_low + filler)[:limit]
+            stats.low_quality_filler_count = len(filler)
+            stats.aggregator_excluded_count = max(len(low) - len(filler), 0)
+
+        stats.high_quality_sources_count = sum(1 for match in selected if match.job.source_quality != "Low")
+        stats.final_visible_jobs_count = len(selected)
+        if len(selected) < limit:
+            if len(non_low) < quality_floor and stats.low_quality_filler_count:
+                stats.reason_if_under_60 = (
+                    f"Only {len(selected)} Apply/Maybe jobs were available after freshness, title, source quality, "
+                    "and link checks; Low-quality sources were used only as limited filler."
+                )
+            elif len(non_low) < quality_floor:
+                stats.reason_if_under_60 = (
+                    f"Only {len(non_low)} non-Low source Apply/Maybe jobs passed strict source quality filters."
+                )
+            else:
+                stats.reason_if_under_60 = (
+                    f"Only {len(selected)} Apply/Maybe jobs were available after quality filtering."
+                )
+        return selected
+
+    @staticmethod
+    def _match_hidden_reasons(match_results: list, memory_split, ranked_matches: list) -> dict[int, str]:
+        selected_ids = {id(match) for match in ranked_matches}
+        terminal_hidden: dict[int, str] = {
+            id(match): f"memory hidden: {status} ({hidden_reason})"
+            for match, status, hidden_reason in memory_split.seen_matches
+        }
+        seen_unapplied_ids = {id(match) for match, _seen_reason in memory_split.seen_unapplied_matches}
+        reasons: dict[int, str] = {}
+        for match in match_results:
+            match_id = id(match)
+            if match_id in selected_ids:
+                reasons[match_id] = "visible in jobs.csv"
+            elif match_id in terminal_hidden:
+                reasons[match_id] = terminal_hidden[match_id]
+            elif match.decision == "Skip":
+                reasons[match_id] = "decision=Skip"
+            elif match_id in seen_unapplied_ids:
+                if match.job.source_quality == "Low":
+                    reasons[match_id] = "seen_unapplied; not selected by quality gate/limit; low source quality"
+                else:
+                    reasons[match_id] = "seen_unapplied; ranked below selected jobs"
+            elif match.job.source_quality == "Low":
+                reasons[match_id] = "not selected by quality gate/limit; low source quality"
+            else:
+                reasons[match_id] = "ranked below selected jobs"
+        return reasons
+
+    @staticmethod
     def _bucket_for_debug(job: JobPosting) -> str:
         bucket = classify_job_bucket(job)
         return bucket if bucket in BUCKET_ORDER else UNCLASSIFIED
@@ -520,11 +720,16 @@ class JobCollector:
             future_to_job = {}
 
             def submit_next() -> bool:
+                if len(selected) >= limit:
+                    return False
                 try:
                     job = next(iterator)
                 except StopIteration:
                     return False
-                future_to_job[executor.submit(self.http.is_reachable, job.apply_link)] = job
+                if self._trusted_linkedin_dataset_link(job):
+                    selected.append(job)
+                    return True
+                future_to_job[executor.submit(self.http.inspect_link, job.apply_link)] = job
                 return True
 
             for _ in range(min(max_workers, len(candidates))):
@@ -534,19 +739,23 @@ class JobCollector:
                 for future in as_completed(list(future_to_job)):
                     job = future_to_job.pop(future)
                     try:
-                        reachable = future.result()
+                        inspection = future.result()
                     except Exception:
-                        reachable = False
+                        inspection = None
 
-                    if reachable:
+                    if inspection and inspection.reachable:
                         selected.append(job)
                         if len(selected) >= limit:
                             break
                     else:
-                        stats.link_failures_removed += 1
-                        stats.record_drop_reason("link verification")
-                        rejected_rows.append(self._rejected_row(job, "link verification"))
-                        self.logger.debug("Dropping unreachable apply link: %s", job.apply_link)
+                        reason = inspection.rejection_reason if inspection else "link verification"
+                        if reason == "link verification":
+                            stats.link_failures_removed += 1
+                            stats.record_drop_reason("link verification")
+                        else:
+                            stats.record_rejection(reason)
+                        rejected_rows.append(self._rejected_row(job, reason))
+                        self.logger.debug("Dropping apply link after verification (%s): %s", reason, job.apply_link)
 
                     submit_next()
                     break
@@ -554,6 +763,14 @@ class JobCollector:
             for future in future_to_job:
                 future.cancel()
         return selected
+
+    @staticmethod
+    def _trusted_linkedin_dataset_link(job: JobPosting) -> bool:
+        return (
+            "brightdata:linkedinjobs" in job.source.lower()
+            and "linkedin.com/jobs/view" in job.apply_link.lower()
+            and job.posted_at is not None
+        )
 
     def _candidate_sort_key(self, job: JobPosting):
         priority = {
@@ -605,7 +822,16 @@ class JobCollector:
             return ""
         paid_source_enabled = any(
             self.settings.source_toggles.get(name, False)
-            for name in ("adzuna", "apify", "rapidapi", "brave_search", "serpapi", "bing_search", "google_cse")
+            for name in (
+                "adzuna",
+                "apify",
+                "brightdata_linkedin_jobs",
+                "rapidapi",
+                "brave_search",
+                "serpapi",
+                "bing_search",
+                "google_cse",
+            )
         )
         search_enabled = any(self.settings.discovery.providers.values())
         if paid_source_enabled or search_enabled:
@@ -653,18 +879,45 @@ class JobCollector:
             removed_by_excluded_keywords=stats.removed_by_excluded_keywords,
             removed_by_c2c=stats.removed_by_c2c,
             removed_by_missing_apply_link=stats.removed_by_missing_apply_link,
+            removed_by_visible_staleness=stats.removed_by_visible_staleness,
+            removed_by_citizenship_required=stats.removed_by_citizenship_required,
+            removed_by_clearance_required=stats.removed_by_clearance_required,
             link_failures_removed=stats.link_failures_removed,
             removed_by_duplicate_history=stats.removed_by_duplicate_history,
             fuzzy_duplicates_removed=stats.fuzzy_duplicates_removed,
             recovered_jobs_count=stats.recovered_jobs_count,
             recovered_title_patterns=stats.recovered_title_patterns,
+            high_quality_sources_count=stats.high_quality_sources_count,
+            aggregator_excluded_count=stats.aggregator_excluded_count,
+            low_quality_filler_count=stats.low_quality_filler_count,
+            final_visible_jobs_count=stats.final_visible_jobs_count,
+            reason_if_under_60=stats.reason_if_under_60,
             provider_counts=dict(Counter(job.ats_provider for job in jobs)),
             category_counts=dict(Counter(job.employer_category for job in jobs)),
             opt_counts=dict(Counter(job.opt_practicality for job in jobs)),
             match_counts=dict(Counter(job.match_quality for job in jobs)),
+            source_quality_counts=dict(Counter(job.source_quality for job in jobs)),
             top_rejection_reasons=dict(Counter(stats.rejection_reason_counts).most_common(10)),
             discovery_report=discovery_report,
         )
+
+    @staticmethod
+    def _attach_production_counts(summary: RunSummary, ranked_matches: list) -> None:
+        summary.linkedin_jobs_used = sum(
+            1
+            for match in ranked_matches
+            if "linkedin" in match.job.source.lower() or "linkedin.com" in match.job.apply_link.lower()
+        )
+        summary.career_ats_jobs_used = max(len(ranked_matches) - summary.linkedin_jobs_used, 0)
+        summary.apply_count = sum(1 for match in ranked_matches if match.decision == "Apply")
+        summary.maybe_count = sum(1 for match in ranked_matches if match.decision == "Maybe")
+        summary.resume_a_count = sum(1 for match in ranked_matches if match.selected_resume == "Resume A")
+        summary.resume_b_count = sum(1 for match in ranked_matches if match.selected_resume == "Resume B")
+        opt_counts = Counter(match.job.opt_practicality for match in ranked_matches)
+        summary.opt_high_count = opt_counts.get("High", 0)
+        summary.opt_medium_count = opt_counts.get("Medium", 0)
+        summary.opt_low_count = opt_counts.get("Low", 0)
+        summary.opt_reject_count = opt_counts.get("Reject", 0)
 
     @staticmethod
     def _export_run_summary(summary: RunSummary, output_path: Path) -> None:
@@ -679,16 +932,51 @@ class JobCollector:
             "removed_by_excluded_keywords": summary.removed_by_excluded_keywords,
             "removed_by_c2c_only": summary.removed_by_c2c,
             "removed_by_missing_apply_link": summary.removed_by_missing_apply_link,
+            "removed_by_visible_staleness": summary.removed_by_visible_staleness,
+            "removed_by_citizenship_required": summary.removed_by_citizenship_required,
+            "removed_by_clearance_required": summary.removed_by_clearance_required,
             "removed_by_link_verification": summary.link_failures_removed,
             "removed_by_duplicate_history": summary.removed_by_duplicate_history,
             "fuzzy_duplicates_removed": summary.fuzzy_duplicates_removed,
             "recovered_jobs_count": summary.recovered_jobs_count,
             "top_recovered_title_patterns": summary.recovered_title_patterns,
+            "high_quality_sources_count": summary.high_quality_sources_count,
+            "aggregator_excluded_count": summary.aggregator_excluded_count,
+            "low_quality_filler_count": summary.low_quality_filler_count,
+            "final_visible_jobs_count": summary.final_visible_jobs_count,
+            "reason_if_under_60": summary.reason_if_under_60,
+            "reason_if_under_50": summary.reason_if_under_50,
+            "discovery_urls_found": summary.discovery_urls_found,
+            "discovery_urls_parsed": summary.discovery_urls_parsed,
+            "linkedin_urls_found": summary.linkedin_urls_found,
+            "ats_urls_found": summary.ats_urls_found,
+            "company_career_urls_found": summary.company_career_urls_found,
+            "aggregator_urls_rejected": summary.aggregator_urls_rejected,
+            "brightdata_urls_found": summary.brightdata_urls_found,
+            "serpapi_urls_found": summary.serpapi_urls_found,
+            "merged_urls": summary.merged_urls,
+            "deduplicated_urls": summary.deduplicated_urls,
             "final_jobs_exported": summary.final_jobs_exported,
+            "new_jobs_exported": summary.new_jobs_exported,
+            "seen_unapplied_exported": summary.seen_unapplied_exported,
+            "previously_seen_hidden": summary.previously_seen_hidden,
+            "applied_hidden": summary.applied_hidden,
+            "skipped_hidden": summary.skipped_hidden,
+            "linkedin_jobs_used": summary.linkedin_jobs_used,
+            "career_ats_jobs_used": summary.career_ats_jobs_used,
+            "apply_count": summary.apply_count,
+            "maybe_count": summary.maybe_count,
+            "resume_a_count": summary.resume_a_count,
+            "resume_b_count": summary.resume_b_count,
+            "opt_high_count": summary.opt_high_count,
+            "opt_medium_count": summary.opt_medium_count,
+            "opt_low_count": summary.opt_low_count,
+            "opt_reject_count": summary.opt_reject_count,
             "jobs_by_provider": summary.provider_counts or {},
             "employer_category_breakdown": summary.category_counts or {},
             "opt_practicality_breakdown": summary.opt_counts or {},
             "match_quality_breakdown": summary.match_counts or {},
+            "source_quality_breakdown": summary.source_quality_counts or {},
             "top_rejection_reasons": summary.top_rejection_reasons or {},
             "message": summary.booster_message,
             "discovery": {
@@ -696,6 +984,14 @@ class JobCollector:
                 "urls_successfully_parsed": summary.discovery_report.urls_successfully_parsed if summary.discovery_report else 0,
                 "urls_rejected": summary.discovery_report.urls_rejected if summary.discovery_report else 0,
                 "jobs_extracted": summary.discovery_report.jobs_extracted if summary.discovery_report else 0,
+                "linkedin_urls_found": summary.discovery_report.linkedin_urls_found if summary.discovery_report else 0,
+                "ats_urls_found": summary.discovery_report.ats_urls_found if summary.discovery_report else 0,
+                "company_career_urls_found": summary.discovery_report.company_career_urls_found if summary.discovery_report else 0,
+                "aggregator_urls_rejected": summary.discovery_report.aggregator_urls_rejected if summary.discovery_report else 0,
+                "brightdata_urls_found": summary.discovery_report.brightdata_urls_found if summary.discovery_report else 0,
+                "serpapi_urls_found": summary.discovery_report.serpapi_urls_found if summary.discovery_report else 0,
+                "merged_urls": summary.discovery_report.merged_urls if summary.discovery_report else 0,
+                "deduplicated_urls": summary.discovery_report.deduplicated_urls if summary.discovery_report else 0,
                 "provider_failures": summary.discovery_report.provider_failures if summary.discovery_report else {},
             },
         }

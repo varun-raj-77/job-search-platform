@@ -41,6 +41,28 @@ class SQLiteCache:
             )
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS job_memory (
+                    memory_key TEXT PRIMARY KEY,
+                    canonical_job_key TEXT NOT NULL DEFAULT '',
+                    normalized_company TEXT NOT NULL,
+                    normalized_title TEXT NOT NULL,
+                    normalized_location TEXT NOT NULL DEFAULT '',
+                    apply_link TEXT NOT NULL,
+                    first_seen_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'seen',
+                    selected_resume TEXT NOT NULL DEFAULT '',
+                    match_score INTEGER NOT NULL DEFAULT 0,
+                    decision TEXT NOT NULL DEFAULT '',
+                    company TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            self._ensure_column("job_memory", "canonical_job_key", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("job_memory", "normalized_location", "TEXT NOT NULL DEFAULT ''")
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS career_pages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     company_name TEXT NOT NULL,
@@ -58,6 +80,14 @@ class SQLiteCache:
                 )
                 """
             )
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        columns = {
+            str(row[1])
+            for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in columns:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def get_http(self, cache_key: str, ttl_seconds: int) -> Optional[str]:
         if ttl_seconds <= 0:
@@ -120,6 +150,89 @@ class SQLiteCache:
         with self._lock:
             rows = self._conn.execute("SELECT dedupe_key FROM seen_jobs").fetchall()
         return {str(row[0]) for row in rows}
+
+    def memory_rows(self) -> list[dict[str, object]]:
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                SELECT memory_key, canonical_job_key, normalized_company, normalized_title,
+                       normalized_location, apply_link,
+                       first_seen_at, last_seen_at, status, selected_resume,
+                       match_score, decision, company, title
+                FROM job_memory
+                """
+            )
+            columns = [description[0] for description in cursor.description]
+            rows = cursor.fetchall()
+        return [{columns[index]: row[index] for index in range(len(columns))} for row in rows]
+
+    def legacy_seen_rows(self) -> list[tuple[str, str]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT dedupe_key, source FROM seen_jobs").fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def upsert_job_memory(
+        self,
+        *,
+        memory_key: str,
+        canonical_job_key: str,
+        normalized_company: str,
+        normalized_title: str,
+        normalized_location: str,
+        apply_link: str,
+        selected_resume: str,
+        match_score: int,
+        decision: str,
+        company: str,
+        title: str,
+        status: str = "seen",
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO job_memory(
+                    memory_key, canonical_job_key, normalized_company, normalized_title,
+                    normalized_location, apply_link,
+                    first_seen_at, last_seen_at, status, selected_resume,
+                    match_score, decision, company, title
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(memory_key) DO UPDATE SET
+                    canonical_job_key = excluded.canonical_job_key,
+                    normalized_location = excluded.normalized_location,
+                    last_seen_at = excluded.last_seen_at,
+                    status = CASE
+                        WHEN job_memory.status IN ('applied', 'manually_skipped', 'rejected', 'archived')
+                            THEN job_memory.status
+                        ELSE excluded.status
+                    END,
+                    selected_resume = excluded.selected_resume,
+                    match_score = CASE
+                        WHEN excluded.match_score > job_memory.match_score THEN excluded.match_score
+                        ELSE job_memory.match_score
+                    END,
+                    decision = excluded.decision,
+                    company = excluded.company,
+                    title = excluded.title
+                """,
+                (
+                    memory_key,
+                    canonical_job_key,
+                    normalized_company,
+                    normalized_title,
+                    normalized_location,
+                    apply_link,
+                    now,
+                    now,
+                    status,
+                    selected_resume,
+                    int(match_score),
+                    decision,
+                    company,
+                    title,
+                ),
+            )
 
     def upsert_career_page(
         self,

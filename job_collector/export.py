@@ -49,6 +49,16 @@ REJECTED_DEBUG_COLUMNS = [
     "Description Snippet",
 ]
 
+DISCOVERY_REPORT_COLUMNS = [
+    "Provider",
+    "Query",
+    "URL",
+    "Domain",
+    "Platform Detected",
+    "Parsed",
+    "Rejection Reason",
+]
+
 
 def export_raw_debug(jobs: Iterable[JobPosting], output_path: str | Path) -> Path:
     path = Path(output_path)
@@ -84,6 +94,27 @@ def export_rejected_debug(rows: Iterable[dict[str, str]], output_path: str | Pat
     return path
 
 
+def export_stale_freshness_debug(rows: Iterable[dict[str, str]], output_path: str | Path) -> Path:
+    stale_rows = [row for row in rows if row.get("Rejection Reason") == "stale_visible_posting"]
+    path = Path(output_path)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=REJECTED_DEBUG_COLUMNS)
+        writer.writeheader()
+        writer.writerows(stale_rows)
+    return path
+
+
+def export_discovery_report(rows: Iterable[dict[str, str]], output_path: str | Path) -> Path:
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=DISCOVERY_REPORT_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in DISCOVERY_REPORT_COLUMNS})
+    return path
+
+
 def debug_paths(csv_path: str | Path) -> tuple[Path, Path]:
     path = Path(csv_path)
     return path.with_name("debug_raw_jobs.csv"), path.with_name("debug_rejected_jobs.csv")
@@ -110,10 +141,14 @@ def export_split_csvs(jobs: Iterable[JobPosting], output_path: str | Path) -> di
     return exported
 
 
-def export_html(jobs: Iterable[JobPosting], output_path: str | Path) -> Path:
+def export_html(
+    jobs: Iterable[JobPosting],
+    output_path: str | Path,
+    matched_rows: Iterable[dict[str, str]] | None = None,
+) -> Path:
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [job.csv_row() for job in jobs]
+    rows = list(matched_rows) if matched_rows is not None else [job.csv_row() for job in jobs]
     work_modes = ["Remote", "Hybrid", "Onsite", "Unknown"]
     employment_filters = ["Full-time", "Contract", "Unknown"]
     cards = "\n".join(_html_card(row) for row in rows)
@@ -356,8 +391,15 @@ def _html_card(row: dict[str, str]) -> str:
     work_mode = row["Work Mode"]
     employment_type = row["Employment Type"]
     employment_filter = "Contract" if "Contract" in employment_type else employment_type
-    search_text = " ".join(row.get(column, "") for column in CSV_COLUMNS).lower()
+    search_text = " ".join(str(value) for value in row.values()).lower()
     safe_url = html.escape(row["Apply Link"], quote=True)
+    match_details = ""
+    if "Match Score" in row:
+        match_details = (
+            f'<span class="detail">Score {html.escape(row.get("Match Score", ""))}</span>'
+            f'<span class="detail">{html.escape(row.get("Decision", ""))}</span>'
+            f'<span class="detail">{html.escape(row.get("Selected Resume", ""))}</span>'
+        )
     return (
         "<article class=\"job-card\" "
         f'data-search="{html.escape(search_text, quote=True)}" '
@@ -374,5 +416,6 @@ def _html_card(row: dict[str, str]) -> str:
         f'<span class="detail">{html.escape(row["Employment Type"])}</span>'
         f'<span class="detail">{html.escape(row["Posted Date"])}</span>'
         f'<span class="detail">{html.escape(row["Source"])}</span>'
+        f"{match_details}"
         '</div></article>'
     )

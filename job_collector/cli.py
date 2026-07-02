@@ -24,6 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sources", help="Comma-separated source names to run.")
     parser.add_argument("--no-auto-expand", action="store_true", help="Disable 24h -> 48h -> 7d fallback.")
     parser.add_argument("--include-seen", action="store_true", help="Include jobs already exported in previous runs.")
+    parser.add_argument("--new-only", action="store_true", help="Show only jobs that have never been seen before.")
     parser.add_argument("--open-html", action="store_true", help="Open the generated jobs.html after the run finishes.")
     parser.add_argument("--refresh-career-index", action="store_true", help="Refresh the local career page index before collection.")
     parser.add_argument("--max-career-pages", type=int, help="Limit built-in career pages indexed during refresh.")
@@ -81,15 +82,22 @@ def main() -> int:
             html_output=args.html_output,
             sources=sources,
             include_seen=args.include_seen,
+            new_only=args.new_only,
             refresh_index=args.refresh_career_index,
             max_career_pages=args.max_career_pages,
         )
         print()
         print("\n".join(result.summary.lines()))
         print(f"  CSV: {result.csv_path}")
+        print(f"  Matched CSV: {result.matched_jobs_path}")
+        print(f"  Score breakdown CSV: {result.score_breakdown_path}")
+        print(f"  All matched candidates debug CSV: {result.all_matched_candidates_debug_path}")
         print(f"  HTML: {result.html_path}")
         print(f"  Debug raw CSV: {result.raw_debug_path}")
         print(f"  Debug rejected CSV: {result.rejected_debug_path}")
+        print(f"  Seen jobs CSV: {result.seen_jobs_path}")
+        print(f"  Stale freshness debug CSV: {result.stale_freshness_debug_path}")
+        print(f"  Discovery report CSV: {result.discovery_report_path}")
         print(f"  Run summary JSON: {result.run_summary_path}")
         print(f"  Bucket summary JSON: {result.bucket_summary_path}")
         print(f"  Rejected title audit CSV: {result.rejected_title_audit_path}")

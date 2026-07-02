@@ -244,10 +244,30 @@ EXCLUDE_PATTERNS = [
     r"\bactive clearance\b",
 ]
 
+VISIBLE_STALE_PATTERNS = [
+    r"\b30\+?\s*days?\s*ago\b",
+    r"\b([1-9]|1[0-2])\s+months?\s+ago\b",
+    r"\bposted\s+over\s+30\s+days?\s+ago\b",
+    r"\bexpired\b",
+    r"\bno longer accepting applications\b",
+    r"\b(this job|this position|this role|posting|applications?)\s+(is\s+)?closed\b",
+]
+
 C2C_PATTERNS = [
     r"\bc2c only\b",
     r"\bcorp[-\s]?to[-\s]?corp only\b",
     r"\bno w2\b",
+]
+
+CITIZENSHIP_PATTERNS = [
+    r"\bcandidates?\s+must\s+be\s+(an?\s+)?u\.?s\.?\s+citizens?\b",
+    r"\bu\.?s\.?\s+citizens?\s+only\b",
+]
+
+CLEARANCE_PATTERNS = [
+    r"\bsecurity\s+clearance\s+required\b",
+    r"\bactive\s+clearance\s+required\b",
+    r"\bclearance\s+required\b",
 ]
 
 SENIORITY_TITLE_PATTERNS = [
@@ -394,6 +414,32 @@ def contains_config_exclusion(title: str, text: str, excluded_keywords: Iterable
 def contains_c2c_only(text: str) -> bool:
     value = normalize_space(text).lower()
     return any(re.search(pattern, value) for pattern in C2C_PATTERNS)
+
+
+def contains_visible_staleness(text: str) -> bool:
+    value = normalize_space(text).lower()
+    return any(re.search(pattern, value) for pattern in VISIBLE_STALE_PATTERNS)
+
+
+def contains_citizenship_required(text: str) -> bool:
+    value = normalize_space(text).lower()
+    return any(re.search(pattern, value) for pattern in CITIZENSHIP_PATTERNS)
+
+
+def contains_clearance_required(text: str) -> bool:
+    value = normalize_space(text).lower()
+    return any(re.search(pattern, value) for pattern in CLEARANCE_PATTERNS)
+
+
+def visible_page_rejection_reason(text: str) -> str:
+    value = normalize_space(text).lower()
+    if contains_visible_staleness(value):
+        return "stale_visible_posting"
+    if contains_citizenship_required(value):
+        return "citizenship_required"
+    if contains_clearance_required(value):
+        return "clearance_required"
+    return ""
 
 
 def contains_seniority_title(title: str) -> bool:
@@ -582,6 +628,12 @@ def evaluate_job(
         return False, "freshness"
     if not location_looks_us(job.location):
         return False, "US/location"
+    if contains_visible_staleness(combined) and "brightdata:linkedinjobs" not in job.source.lower():
+        return False, "stale_visible_posting"
+    if contains_citizenship_required(combined):
+        return False, "citizenship_required"
+    if contains_clearance_required(combined):
+        return False, "clearance_required"
     if exclude_c2c_only and contains_c2c_only(combined):
         return False, "C2C-only"
     if has_hard_title_exclusion(job.title):

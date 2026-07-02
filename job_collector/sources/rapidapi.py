@@ -102,6 +102,9 @@ class RapidAPIAdapter(SourceAdapter):
             "last_error": "",
             "query_report_path": "jsearch_query_report.csv",
         }
+        if not self._env_bool("ENABLE_RAPIDAPI", True):
+            self.logger.info("Skipping RapidAPI because ENABLE_RAPIDAPI=false")
+            return []
         api_key = self.context.env.get("RAPIDAPI_KEY", "").strip()
         if not api_key:
             self.logger.info("Skipping RapidAPI because RAPIDAPI_KEY is not set")
@@ -141,6 +144,18 @@ class RapidAPIAdapter(SourceAdapter):
                 self.last_metrics["failed_calls"] += 1
                 self.last_metrics["last_error"] = str(exc)
                 self.logger.warning("RapidAPI search failed for %r: %s", query, exc)
+                if self._is_429(exc) and self._env_bool("RAPIDAPI_DISABLE_ON_429", False):
+                    self.logger.warning("Disabling remaining RapidAPI queries for this run after HTTP 429")
+                    query_rows.append(
+                        {
+                            "query": query,
+                            "raw_jobs_returned": 0,
+                            "final_jobs_kept": 0,
+                            "duplicates_removed": 0,
+                            "calls_used": 1,
+                        }
+                    )
+                    break
                 continue
 
             for item in self._result_items(data):
@@ -207,6 +222,19 @@ class RapidAPIAdapter(SourceAdapter):
         self._write_query_report(query_rows)
         self._save_high_performing_queries(query_rows)
         return jobs[: max(limit * 3, limit)]
+
+    def _env_bool(self, key: str, default: bool) -> bool:
+        value = str(self.context.env.get(key, "")).strip().lower()
+        if value in {"1", "true", "yes", "on"}:
+            return True
+        if value in {"0", "false", "no", "off"}:
+            return False
+        return default
+
+    @staticmethod
+    def _is_429(exc: Exception) -> bool:
+        status_code = getattr(exc, "status_code", None)
+        return status_code == 429 or "429" in str(exc)
 
     @staticmethod
     def _result_items(data: object) -> list[dict]:
