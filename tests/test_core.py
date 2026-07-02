@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import csv
+import json
+import logging
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -8,6 +11,8 @@ from tempfile import TemporaryDirectory
 from job_collector.classification import enrich_job, employer_category, source_quality
 from job_collector.buckets import BUCKET_A, BUCKET_B, BUCKET_C, UNCLASSIFIED, classify_job_bucket
 from job_collector.cache import SQLiteCache
+from job_collector.decision_engine import AIDecisionEngine
+from job_collector.discovery import DiscoveryReport
 from job_collector.filters import (
     dedupe_key,
     evaluate_job,
@@ -20,7 +25,8 @@ from job_collector.filters import (
 from job_collector.fuzzy_dedupe import is_fuzzy_duplicate
 from job_collector.matcher import match_job, select_resume
 from job_collector.memory import JobMemory
-from job_collector.models import JobPosting
+from job_collector.models import CSV_COLUMNS, JobPosting
+from job_collector.pipeline_models import FilterStats, discovery_report_as_dict
 from job_collector.resume import ResumeProfile, extract_resume_text
 from job_collector.sources import discover_source_adapters
 from job_collector.sources.job_posting_feed import JobPostingFeedAdapter
@@ -234,6 +240,94 @@ class DiscoveryTests(unittest.TestCase):
             "staffing_pages",
         }
         self.assertTrue(expected.issubset(set(adapters)))
+
+
+class EngineBoundaryTests(unittest.TestCase):
+    def test_job_upsert_keeps_one_row_and_seen_timestamps(self):
+        with TemporaryDirectory() as tmpdir:
+            cache = SQLiteCache(Path(tmpdir) / "jobs.sqlite3")
+            try:
+                first = self._job(source="Greenhouse:example")
+                run_id = cache.start_collector_run(source_names=["greenhouse"], window_label="24 hour(s)")
+                cache.upsert_collected_jobs([first], run_id=run_id)
+                cache.finish_collector_run(
+                    run_id,
+                    status="completed",
+                    raw_count=1,
+                    stored_count=1,
+                    rejected_count=0,
+                    metadata={},
+                )
+
+                second = JobPosting(**{**first.__dict__, "source": "Ashby:example"})
+                second_run_id = cache.start_collector_run(source_names=["ashby"], window_label="24 hour(s)")
+                cache.upsert_collected_jobs([second], run_id=second_run_id)
+
+                row = cache._conn.execute(
+                    "SELECT COUNT(*), source, first_seen, last_seen, status FROM jobs"
+                ).fetchone()
+                self.assertEqual(row[0], 1)
+                self.assertEqual(row[1], "Ashby:example")
+                self.assertLessEqual(row[2], row[3])
+                self.assertEqual(row[4], "active")
+            finally:
+                cache.close()
+
+    def test_decision_engine_reads_sqlite_and_keeps_csv_columns(self):
+        with TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            resume_a = tmp_path / "resume_a.txt"
+            resume_b = tmp_path / "resume_b.txt"
+            resume_a.write_text("React TypeScript Node.js REST GraphQL AWS Docker", encoding="utf-8")
+            resume_b.write_text("React TypeScript JavaScript HTML CSS frontend UI", encoding="utf-8")
+            cache = SQLiteCache(tmp_path / "jobs.sqlite3")
+            try:
+                stats = FilterStats(total_found=1)
+                run_id = cache.start_collector_run(source_names=["greenhouse"], window_label="24 hour(s)")
+                cache.upsert_collected_jobs([self._job()], run_id=run_id)
+                cache.finish_collector_run(
+                    run_id,
+                    status="completed",
+                    raw_count=1,
+                    stored_count=1,
+                    rejected_count=0,
+                    metadata={
+                        "stats": stats.as_dict(),
+                        "discovery_report": discovery_report_as_dict(DiscoveryReport()),
+                        "rejected_rows": [],
+                    },
+                )
+
+                engine = AIDecisionEngine(
+                    env={"RESUME_A_PATH": str(resume_a), "RESUME_B_PATH": str(resume_b)},
+                    cache=cache,
+                    logger=logging.getLogger("test"),
+                )
+                result = engine.run(run_id=run_id, limit=10, output=str(tmp_path / "jobs.csv"))
+
+                with result.csv_path.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle)
+                    self.assertEqual(reader.fieldnames, CSV_COLUMNS)
+                    rows = list(reader)
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(result.html_path.exists())
+                self.assertEqual(json.loads(result.run_summary_path.read_text(encoding="utf-8"))["final_jobs_exported"], 1)
+            finally:
+                cache.close()
+
+    @staticmethod
+    def _job(source: str = "Greenhouse:example") -> JobPosting:
+        return JobPosting(
+            company="Example",
+            title="React Developer",
+            location="Remote, United States",
+            work_mode="Remote",
+            employment_type="Full-time",
+            posted_at=now_utc(),
+            source=source,
+            apply_link="https://example.com/jobs/react-developer",
+            description="React TypeScript JavaScript frontend UI engineering",
+        )
 
 
 class ResumeMatchingTests(unittest.TestCase):

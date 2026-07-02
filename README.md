@@ -17,6 +17,15 @@ Debug files are separate:
 - `debug_rejected_jobs.csv`
 - `run_summary.json`
 
+## Architecture
+
+The pipeline is split into two engines:
+
+- Job Collector: collects, normalizes, deduplicates, and stores jobs in SQLite.
+- AI Decision Engine: reads SQLite jobs, evaluates them, ranks them, and writes the existing outputs.
+
+See `docs/phase4_architecture.md` for the schema, migration notes, and extension path for new collectors.
+
 ## Windows Setup
 
 ```powershell
