@@ -148,8 +148,8 @@ class JobCollectorEngine:
 
         for index, (label, window) in enumerate(windows):
             since = now_utc() - window
-            raw_jobs, discovery_report = self._collect_raw(since=since, limit=limit, sources=sources)
-            filtered_jobs, stats, rejected_rows = self._normalize_dedupe(raw_jobs, since, history_keys)
+            raw_jobs, discovery_report, source_metadata = self._collect_raw(since=since, limit=limit, sources=sources)
+            filtered_jobs, stats, rejected_rows = self._normalize_dedupe(raw_jobs, since, history_keys, source_metadata)
             if self.verify_links:
                 filtered_jobs = self._select_reachable(filtered_jobs, stats, rejected_rows)
             final_jobs = filtered_jobs
@@ -205,21 +205,30 @@ class JobCollectorEngine:
         since,
         limit: int,
         sources: Iterable[str] | None = None,
-    ) -> tuple[list[JobPosting], DiscoveryReport]:
+    ) -> tuple[list[JobPosting], DiscoveryReport, dict[str, int | bool]]:
         adapters = build_adapters(self.context, sources, self.settings.source_toggles)
         all_jobs: list[JobPosting] = []
         discovery_report = DiscoveryReport()
         source_failures: dict[str, str] = {}
+        source_metadata: dict[str, int | bool] = {}
 
         self.logger.info("Searching %s source(s) since %s", len(adapters), since.date().isoformat())
         with ThreadPoolExecutor(max_workers=min(len(adapters), 6) or 1) as executor:
-            futures = {executor.submit(adapter.collect, since, limit): adapter.name for adapter in adapters}
+            futures = {executor.submit(adapter.collect, since, limit): adapter for adapter in adapters}
             for future in as_completed(futures):
-                source_name = futures[future]
+                adapter = futures[future]
+                source_name = adapter.name
                 try:
                     source_jobs = future.result()
                     self.logger.info("%s returned %s raw posting(s)", source_name, len(source_jobs))
                     all_jobs.extend(source_jobs)
+                    metadata = getattr(adapter, "source_metadata", None)
+                    if isinstance(metadata, dict):
+                        for key, value in metadata.items():
+                            if isinstance(value, bool):
+                                source_metadata[key] = bool(source_metadata.get(key, False)) or value
+                            elif isinstance(value, int):
+                                source_metadata[key] = int(source_metadata.get(key, 0) or 0) + value
                 except Exception as exc:
                     source_failures[source_name] = str(exc)
                     self.logger.warning("%s failed: %s", source_name, exc)
@@ -235,13 +244,14 @@ class JobCollectorEngine:
         if source_failures:
             discovery_report.provider_failures.update(source_failures)
 
-        return all_jobs, discovery_report
+        return all_jobs, discovery_report, source_metadata
 
     def _normalize_dedupe(
         self,
         jobs: Iterable[JobPosting],
         since,
         history_keys: set[str],
+        source_metadata: dict[str, int | bool] | None = None,
     ) -> tuple[list[JobPosting], FilterStats, list[dict[str, str]]]:
         raw_jobs = list(jobs)
         stats = FilterStats(total_found=len(raw_jobs))
@@ -298,7 +308,23 @@ class JobCollectorEngine:
             if bucket in BUCKET_ORDER:
                 stats.bucket_summary.total_collected[bucket] += 1
 
-        return list(deduped.values()), stats, rejected_rows
+        final_jobs = list(deduped.values())
+        self._attach_adaptive_stats(stats, final_jobs, source_metadata or {})
+        return final_jobs, stats, rejected_rows
+
+    @staticmethod
+    def _attach_adaptive_stats(
+        stats: FilterStats,
+        final_jobs: list[JobPosting],
+        source_metadata: dict[str, int | bool],
+    ) -> None:
+        stats.adaptive_search_enabled = bool(source_metadata.get("adaptive_search_enabled"))
+        stats.adaptive_search_queries_run = int(source_metadata.get("adaptive_search_queries_run") or 0)
+        stats.adaptive_search_raw_jobs = int(source_metadata.get("adaptive_search_raw_jobs") or 0)
+        stats.adaptive_search_unique_jobs = int(source_metadata.get("adaptive_search_unique_jobs") or 0)
+        stats.adaptive_search_new_jobs = sum(
+            1 for job in final_jobs if "brightdata:linkedinjobs:adaptive" in job.source.lower()
+        )
 
     def _select_reachable(
         self,

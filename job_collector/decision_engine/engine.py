@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..audit import export_rejected_title_audit, title_pattern
+from ..adaptive_search import adaptive_search_enabled, career_dna_ranking_adjustment
 from ..buckets import BUCKET_ORDER, BUCKET_TARGET, BucketSummary, classify_job_bucket
 from ..cache import SQLiteCache
 from ..classification import enrich_job
@@ -22,11 +24,11 @@ from ..export import (
 )
 from ..filters import dedupe_key, matches_recoverable_title
 from ..matcher import (
+    MatchResult,
     export_all_matched_candidates_debug,
     export_matched_jobs,
     export_score_breakdown,
     match_jobs,
-    sort_matches_for_html,
 )
 from ..memory import JobMemory, export_seen_jobs
 from ..models import JobPosting
@@ -37,7 +39,24 @@ from ..pipeline_models import (
     discovery_report_from_dict,
     filter_stats_from_dict,
 )
+from ..quality_engine import assess_quality, visible_quality_counts
 from ..resume import load_resume_profiles
+from ..utils import now_utc
+
+
+@dataclass
+class DecisionEvaluation:
+    run_id: int
+    window_label: str
+    ranked_matches: list[MatchResult]
+    match_results: list[MatchResult]
+    memory_split: object
+    stats: FilterStats
+    discovery_report: object
+    rejected_rows: list[dict[str, str]]
+    metadata: dict
+    analyzed_jobs: list[JobPosting]
+    quality_hidden_reasons: dict[int, str]
 
 
 class AIDecisionEngine:
@@ -63,46 +82,36 @@ class AIDecisionEngine:
         html_output: str | None = None,
         include_seen: bool = False,
         new_only: bool = False,
+        rolling_windows_evaluated: list[str] | None = None,
     ) -> RunResult:
-        selected_run_id = run_id if run_id is not None else self.cache.latest_collector_run_id()
-        if selected_run_id is None:
-            raise RuntimeError("No completed collector run is available in SQLite.")
-
-        collector_run = self.cache.collector_run(selected_run_id)
-        metadata = dict(collector_run.get("metadata") or {})
-        stats = filter_stats_from_dict(metadata.get("stats") if isinstance(metadata, dict) else {})
-        discovery_report = discovery_report_from_dict(
-            metadata.get("discovery_report") if isinstance(metadata, dict) else {}
+        evaluation = self.preview(
+            run_id=run_id,
+            limit=limit,
+            include_seen=include_seen,
+            new_only=new_only,
         )
-        rejected_rows = [
-            dict(row)
-            for row in list(metadata.get("rejected_rows") or [])
-            if isinstance(row, dict)
-        ]
-        window_label = str(collector_run.get("window_label") or "unknown")
-        stored_jobs = self.cache.jobs_for_run(selected_run_id)
-        analyzed_jobs = [enrich_job(job) for job in stored_jobs]
-        final_jobs = self._prepare_candidates(analyzed_jobs, limit, stats, rejected_rows)
-
-        resume_profiles = load_resume_profiles(
-            resume_a_path=self.env.get("RESUME_A_PATH", ""),
-            resume_b_path=self.env.get("RESUME_B_PATH", ""),
-        )
-        match_results = match_jobs(final_jobs, resume_profiles)
-        self.cache.upsert_analysis(match_results)
-
-        memory = JobMemory(self.cache)
-        memory_split = memory.split(match_results, new_only=new_only and not include_seen)
-        new_ranked = sort_matches_for_html(memory_split.new_matches)
-        seen_unapplied_ranked = sort_matches_for_html([match for match, _reason in memory_split.seen_unapplied_matches])
-        ranked_matches = self._quality_gate_matches(new_ranked, seen_unapplied_ranked, limit, stats)
+        self.cache.upsert_analysis(evaluation.match_results)
+        ranked_matches = evaluation.ranked_matches
+        memory_split = evaluation.memory_split
+        stats = evaluation.stats
+        metadata = evaluation.metadata
+        discovery_report = evaluation.discovery_report
+        rejected_rows = evaluation.rejected_rows
+        window_label = evaluation.window_label
+        analyzed_jobs = evaluation.analyzed_jobs
 
         all_matched_candidates_debug_path = Path(output).with_name("all_matched_candidates_debug.csv")
         export_all_matched_candidates_debug(
-            match_results,
+            evaluation.match_results,
             all_matched_candidates_debug_path,
-            self._match_hidden_reasons(match_results, memory_split, ranked_matches),
+            self._match_hidden_reasons(
+                evaluation.match_results,
+                memory_split,
+                ranked_matches,
+                evaluation.quality_hidden_reasons,
+            ),
         )
+        memory = JobMemory(self.cache)
         memory.record_exported(ranked_matches)
         memory.touch_hidden(memory_split.seen_matches)
         self.cache.upsert_applications(ranked_matches)
@@ -151,16 +160,18 @@ class AIDecisionEngine:
                 stats.reason_if_under_60
                 or f"Only {len(exported_jobs)} Apply/Maybe jobs passed discovery, source quality, freshness, link, and role filters."
             )
-        exported_ids = {id(match) for match in ranked_matches}
-        new_ids = {id(match) for match in new_ranked}
+        new_ids = {id(match) for match in memory_split.new_matches}
         summary.new_jobs_exported = sum(1 for match in ranked_matches if id(match) in new_ids)
         summary.seen_unapplied_exported = sum(
-            1 for match in ranked_matches if id(match) in exported_ids and id(match) not in new_ids
+            1 for match in ranked_matches if id(match) not in new_ids
         )
         summary.previously_seen_hidden = memory_split.previously_seen_hidden
         summary.applied_hidden = memory_split.applied_hidden
         summary.skipped_hidden = memory_split.skipped_hidden
         self._attach_production_counts(summary, ranked_matches)
+        self._attach_rolling_counts(summary, ranked_matches, limit)
+        summary.rolling_windows_evaluated = rolling_windows_evaluated or [window_label]
+        summary.rolling_window_used = window_label
 
         run_summary_path = Path(output).with_name("run_summary.json")
         bucket_summary_path = Path(output).with_name("bucket_summary.json")
@@ -186,6 +197,63 @@ class AIDecisionEngine:
             seen_jobs_path,
             stale_freshness_debug_path,
             discovery_report_path,
+        )
+
+    def preview(
+        self,
+        *,
+        run_id: int | None,
+        limit: int,
+        include_seen: bool = False,
+        new_only: bool = False,
+    ) -> DecisionEvaluation:
+        selected_run_id = run_id if run_id is not None else self.cache.latest_collector_run_id()
+        if selected_run_id is None:
+            raise RuntimeError("No completed collector run is available in SQLite.")
+
+        collector_run = self.cache.collector_run(selected_run_id)
+        metadata = dict(collector_run.get("metadata") or {})
+        stats = filter_stats_from_dict(metadata.get("stats") if isinstance(metadata, dict) else {})
+        discovery_report = discovery_report_from_dict(
+            metadata.get("discovery_report") if isinstance(metadata, dict) else {}
+        )
+        rejected_rows = [
+            dict(row)
+            for row in list(metadata.get("rejected_rows") or [])
+            if isinstance(row, dict)
+        ]
+        window_label = str(collector_run.get("window_label") or "unknown")
+        stored_jobs = self.cache.jobs_for_run(selected_run_id)
+        analyzed_jobs = [enrich_job(job) for job in stored_jobs]
+        final_jobs = self._prepare_candidates(analyzed_jobs, limit, stats, rejected_rows)
+
+        resume_profiles = load_resume_profiles(
+            resume_a_path=self.env.get("RESUME_A_PATH", ""),
+            resume_b_path=self.env.get("RESUME_B_PATH", ""),
+        )
+        match_results = match_jobs(final_jobs, resume_profiles)
+
+        memory = JobMemory(self.cache)
+        memory_split = memory.split(match_results, new_only=new_only and not include_seen)
+        ranked_matches = self._quality_gate_matches(
+            memory_split.new_matches,
+            [match for match, _reason in memory_split.seen_unapplied_matches],
+            limit,
+            stats,
+            adaptive_overlay_enabled=adaptive_search_enabled(self.env),
+        )
+        return DecisionEvaluation(
+            run_id=selected_run_id,
+            window_label=window_label,
+            ranked_matches=ranked_matches,
+            match_results=match_results,
+            memory_split=memory_split,
+            stats=stats,
+            discovery_report=discovery_report,
+            rejected_rows=rejected_rows,
+            metadata=metadata,
+            analyzed_jobs=analyzed_jobs,
+            quality_hidden_reasons=dict(stats.quality_hidden_reasons),
         )
 
     def _prepare_candidates(
@@ -268,13 +336,47 @@ class AIDecisionEngine:
 
     @staticmethod
     def _quality_gate_matches(
-        new_ranked: list,
-        seen_unapplied_ranked: list,
+        new_matches: list,
+        seen_unapplied_matches: list,
         limit: int,
         stats: FilterStats,
+        adaptive_overlay_enabled: bool = False,
     ) -> list:
-        eligible = [match for match in new_ranked if match.decision != "Skip"]
-        eligible.extend(match for match in seen_unapplied_ranked if match.decision != "Skip")
+        combined = [*new_matches, *seen_unapplied_matches]
+        quality_result = assess_quality(combined)
+        assessments = quality_result.assessments
+        ranked = AIDecisionEngine._rank_with_memory_penalty(
+            new_matches,
+            seen_unapplied_matches,
+            assessments,
+            adaptive_overlay_enabled=adaptive_overlay_enabled,
+        )
+        eligible = [match for match in ranked if match.decision != "Skip"]
+        hard_hidden = [
+            match
+            for match in eligible
+            if assessments.get(id(match)) and assessments[id(match)].hard_hide
+        ]
+        stats.removed_by_quality_engine = len(hard_hidden)
+        stats.demoted_by_quality_engine = sum(
+            1
+            for match in eligible
+            if assessments.get(id(match))
+            and not assessments[id(match)].hard_hide
+            and assessments[id(match)].demotion_penalty
+        )
+        stats.quality_removed_categories = dict(
+            Counter(
+                category
+                for match in hard_hidden
+                for category in assessments[id(match)].categories
+            ).most_common(10)
+        )
+        stats.quality_hidden_reasons = {
+            id(match): assessments[id(match)].reason
+            for match in hard_hidden
+        }
+        eligible = [match for match in eligible if id(match) not in stats.quality_hidden_reasons]
         quality_floor = min(35, limit)
         non_low = [match for match in eligible if match.job.source_quality != "Low"]
         low = [match for match in eligible if match.job.source_quality == "Low"]
@@ -292,6 +394,16 @@ class AIDecisionEngine:
 
         stats.high_quality_sources_count = sum(1 for match in selected if match.job.source_quality != "Low")
         stats.final_visible_jobs_count = len(selected)
+        visible_counts = visible_quality_counts(selected, assessments)
+        stats.quality_good = visible_counts.get("Good", 0)
+        stats.quality_risky = visible_counts.get("Risky", 0)
+        stats.quality_reject = visible_counts.get("Reject", 0)
+        stats.adaptive_search_apply_maybe = sum(
+            1
+            for match in selected
+            if "brightdata:linkedinjobs:adaptive" in match.job.source.lower()
+            and match.decision in {"Apply", "Maybe"}
+        )
         if len(selected) < limit:
             if len(non_low) < quality_floor and stats.low_quality_filler_count:
                 stats.reason_if_under_60 = (
@@ -309,8 +421,43 @@ class AIDecisionEngine:
         return selected
 
     @staticmethod
-    def _match_hidden_reasons(match_results: list, memory_split, ranked_matches: list) -> dict[int, str]:
+    def _rank_with_memory_penalty(
+        new_matches: list[MatchResult],
+        seen_unapplied_matches: list[MatchResult],
+        quality_assessments: dict[int, object] | None = None,
+        adaptive_overlay_enabled: bool = False,
+    ) -> list[MatchResult]:
+        decision_rank = {"Apply": 0, "Maybe": 1, "Skip": 2}
+        seen_ids = {id(match) for match in seen_unapplied_matches}
+        quality_assessments = quality_assessments or {}
+        combined = [*new_matches, *seen_unapplied_matches]
+        return sorted(
+            combined,
+            key=lambda match: (
+                decision_rank.get(match.decision, 3),
+                -(
+                    match.match_score
+                    - (4 if id(match) in seen_ids else 0)
+                    - getattr(quality_assessments.get(id(match)), "demotion_penalty", 0)
+                    + (
+                        career_dna_ranking_adjustment(match, quality_assessments.get(id(match)))
+                        if adaptive_overlay_enabled
+                        else 0
+                    )
+                ),
+                match.job.company.lower(),
+            ),
+        )
+
+    @staticmethod
+    def _match_hidden_reasons(
+        match_results: list,
+        memory_split,
+        ranked_matches: list,
+        quality_hidden_reasons: dict[int, str] | None = None,
+    ) -> dict[int, str]:
         selected_ids = {id(match) for match in ranked_matches}
+        quality_hidden_reasons = quality_hidden_reasons or {}
         terminal_hidden: dict[int, str] = {
             id(match): f"memory hidden: {status} ({hidden_reason})"
             for match, status, hidden_reason in memory_split.seen_matches
@@ -321,6 +468,8 @@ class AIDecisionEngine:
             match_id = id(match)
             if match_id in selected_ids:
                 reasons[match_id] = "visible in jobs.csv"
+            elif match_id in quality_hidden_reasons:
+                reasons[match_id] = quality_hidden_reasons[match_id]
             elif match_id in terminal_hidden:
                 reasons[match_id] = terminal_hidden[match_id]
             elif match.decision == "Skip":
@@ -451,6 +600,12 @@ class AIDecisionEngine:
             aggregator_excluded_count=stats.aggregator_excluded_count,
             low_quality_filler_count=stats.low_quality_filler_count,
             final_visible_jobs_count=stats.final_visible_jobs_count,
+            removed_by_quality_engine=stats.removed_by_quality_engine,
+            demoted_by_quality_engine=stats.demoted_by_quality_engine,
+            quality_good=stats.quality_good,
+            quality_risky=stats.quality_risky,
+            quality_reject=stats.quality_reject,
+            quality_removed_categories=stats.quality_removed_categories,
             reason_if_under_60=stats.reason_if_under_60,
             provider_counts=dict(Counter(job.ats_provider for job in jobs)),
             category_counts=dict(Counter(job.employer_category for job in jobs)),
@@ -458,6 +613,12 @@ class AIDecisionEngine:
             match_counts=dict(Counter(job.match_quality for job in jobs)),
             source_quality_counts=dict(Counter(job.source_quality for job in jobs)),
             top_rejection_reasons=dict(Counter(stats.rejection_reason_counts).most_common(10)),
+            adaptive_search_enabled=stats.adaptive_search_enabled,
+            adaptive_search_queries_run=stats.adaptive_search_queries_run,
+            adaptive_search_raw_jobs=stats.adaptive_search_raw_jobs,
+            adaptive_search_unique_jobs=stats.adaptive_search_unique_jobs,
+            adaptive_search_new_jobs=stats.adaptive_search_new_jobs,
+            adaptive_search_apply_maybe=stats.adaptive_search_apply_maybe,
             discovery_report=discovery_report,
         )
 
@@ -478,6 +639,36 @@ class AIDecisionEngine:
         summary.opt_medium_count = opt_counts.get("Medium", 0)
         summary.opt_low_count = opt_counts.get("Low", 0)
         summary.opt_reject_count = opt_counts.get("Reject", 0)
+        summary.adaptive_search_apply_maybe = sum(
+            1
+            for match in ranked_matches
+            if "brightdata:linkedinjobs:adaptive" in match.job.source.lower()
+            and match.decision in {"Apply", "Maybe"}
+        )
+
+    @staticmethod
+    def _attach_rolling_counts(summary: RunSummary, ranked_matches: list, limit: int) -> None:
+        now = now_utc()
+        ages: list[float] = []
+        for match in ranked_matches:
+            posted_at = match.job.posted_at
+            if posted_at is None:
+                continue
+            age_hours = max(0.0, (now - posted_at).total_seconds() / 3600)
+            ages.append(age_hours)
+            if age_hours <= 24:
+                summary.jobs_from_24h += 1
+            elif age_hours <= 48:
+                summary.jobs_from_48h += 1
+            elif age_hours <= 24 * 7:
+                summary.jobs_from_7d += 1
+        if ages:
+            summary.average_job_age_hours = round(sum(ages) / len(ages), 1)
+        if len(ranked_matches) < limit:
+            summary.reason_if_under_limit = (
+                summary.reason_if_under_60
+                or f"Only {len(ranked_matches)} Apply/Maybe jobs were available within the rolling window."
+            )
 
     @staticmethod
     def _export_run_summary(summary: RunSummary, output_path: Path) -> None:
@@ -504,6 +695,12 @@ class AIDecisionEngine:
             "aggregator_excluded_count": summary.aggregator_excluded_count,
             "low_quality_filler_count": summary.low_quality_filler_count,
             "final_visible_jobs_count": summary.final_visible_jobs_count,
+            "removed_by_quality_engine": summary.removed_by_quality_engine,
+            "demoted_by_quality_engine": summary.demoted_by_quality_engine,
+            "quality_good": summary.quality_good,
+            "quality_risky": summary.quality_risky,
+            "quality_reject": summary.quality_reject,
+            "quality_removed_categories": summary.quality_removed_categories,
             "reason_if_under_60": summary.reason_if_under_60,
             "reason_if_under_50": summary.reason_if_under_50,
             "discovery_urls_found": summary.discovery_urls_found,
@@ -519,6 +716,13 @@ class AIDecisionEngine:
             "final_jobs_exported": summary.final_jobs_exported,
             "new_jobs_exported": summary.new_jobs_exported,
             "seen_unapplied_exported": summary.seen_unapplied_exported,
+            "jobs_from_24h": summary.jobs_from_24h,
+            "jobs_from_48h": summary.jobs_from_48h,
+            "jobs_from_7d": summary.jobs_from_7d,
+            "average_job_age_hours": summary.average_job_age_hours,
+            "rolling_windows_evaluated": summary.rolling_windows_evaluated,
+            "rolling_window_used": summary.rolling_window_used,
+            "reason_if_under_limit": summary.reason_if_under_limit,
             "previously_seen_hidden": summary.previously_seen_hidden,
             "applied_hidden": summary.applied_hidden,
             "skipped_hidden": summary.skipped_hidden,
@@ -532,6 +736,12 @@ class AIDecisionEngine:
             "opt_medium_count": summary.opt_medium_count,
             "opt_low_count": summary.opt_low_count,
             "opt_reject_count": summary.opt_reject_count,
+            "adaptive_search_enabled": summary.adaptive_search_enabled,
+            "adaptive_search_queries_run": summary.adaptive_search_queries_run,
+            "adaptive_search_raw_jobs": summary.adaptive_search_raw_jobs,
+            "adaptive_search_unique_jobs": summary.adaptive_search_unique_jobs,
+            "adaptive_search_new_jobs": summary.adaptive_search_new_jobs,
+            "adaptive_search_apply_maybe": summary.adaptive_search_apply_maybe,
             "jobs_by_provider": summary.provider_counts or {},
             "employer_category_breakdown": summary.category_counts or {},
             "opt_practicality_breakdown": summary.opt_counts or {},

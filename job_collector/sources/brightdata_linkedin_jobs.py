@@ -3,6 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
+from job_collector.adaptive_search import (
+    LinkedInSearchInput,
+    adaptive_search_enabled,
+    generate_linkedin_search_inputs,
+)
 from job_collector.brightdata_linkedin_client import (
     DATASET_ID,
     BrightDataLinkedInResult,
@@ -34,8 +39,11 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
     name = "brightdata_linkedin_jobs"
 
     _run_cache: ClassVar[dict[tuple[str, str, int], list[JobPosting]]] = {}
+    _metadata_cache: ClassVar[dict[tuple, dict[str, int | bool]]] = {}
+    source_metadata: dict[str, int | bool] = {}
 
     def collect(self, since: datetime, limit: int) -> list[JobPosting]:
+        self.source_metadata = {}
         if self.context.env.get("ENABLE_BRIGHTDATA_LINKEDIN_JOBS", "true").strip().lower() in {"0", "false", "no"}:
             self.logger.info("Bright Data LinkedIn Jobs disabled by ENABLE_BRIGHTDATA_LINKEDIN_JOBS")
             return []
@@ -46,12 +54,21 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
             return []
 
         dataset_id = self.context.env.get("BRIGHTDATA_LINKEDIN_JOBS_DATASET_ID", DATASET_ID).strip() or DATASET_ID
+        time_range = self._time_range(since)
+        if adaptive_search_enabled(self.context.env):
+            jobs = self._collect_adaptive(
+                api_key=api_key,
+                dataset_id=dataset_id,
+                time_range=time_range,
+            )
+            return jobs
+
         queries = self._queries()
         max_queries = max(1, env_int(self.context.env, "BRIGHTDATA_LINKEDIN_JOBS_MAX_QUERIES", len(queries)))
         queries = queries[:max_queries]
-        time_range = self._time_range(since)
         cache_key = ("daily_linkedin_jobs", time_range, len(queries))
         if cache_key in self._run_cache:
+            self.source_metadata = dict(self._metadata_cache.get(cache_key, {}))
             return list(self._run_cache[cache_key])
 
         result = self._fetch_rows(
@@ -70,7 +87,78 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
             len(jobs),
             result.raw_status,
         )
+        self.source_metadata = {
+            "adaptive_search_enabled": False,
+            "adaptive_search_queries_run": 0,
+            "adaptive_search_raw_jobs": 0,
+            "adaptive_search_unique_jobs": 0,
+        }
         self._run_cache[cache_key] = jobs
+        self._metadata_cache[cache_key] = dict(self.source_metadata)
+        return list(jobs)
+
+    def _collect_adaptive(
+        self,
+        *,
+        api_key: str,
+        dataset_id: str,
+        time_range: str,
+    ) -> list[JobPosting]:
+        max_queries = max(1, env_int(self.context.env, "ADAPTIVE_SEARCH_MAX_QUERIES", 20))
+        batch_size = max(1, env_int(self.context.env, "ADAPTIVE_SEARCH_BATCH_SIZE", 5))
+        search_inputs = generate_linkedin_search_inputs(time_range=time_range, max_queries=max_queries)
+        if not search_inputs:
+            self.logger.info("Adaptive LinkedIn search enabled but no Career DNA queries were generated; falling back to defaults")
+            return []
+
+        cache_key = ("adaptive_linkedin_jobs", time_range, len(search_inputs), batch_size)
+        if cache_key in self._run_cache:
+            self.source_metadata = dict(self._metadata_cache.get(cache_key, {}))
+            return list(self._run_cache[cache_key])
+
+        all_rows: list[dict[str, Any]] = []
+        all_jobs: list[JobPosting] = []
+        for batch_index, batch in enumerate(_batches(search_inputs, batch_size), start=1):
+            self.logger.info(
+                "Submitting adaptive Bright Data LinkedIn batch %s: inputs=%s time_range=%s",
+                batch_index,
+                len(batch),
+                time_range,
+            )
+            result = self._fetch_rows(
+                api_key=api_key,
+                dataset_id=dataset_id,
+                queries=[],
+                time_range=time_range,
+                search_inputs=batch,
+            )
+            all_rows.extend(result.rows)
+            all_jobs.extend(self._to_jobs(result.rows, adaptive=True))
+            self.logger.info(
+                "Adaptive Bright Data LinkedIn batch %s snapshot_id=%s poll_duration=%ss parse_mode=%s raw_rows=%s status=%s",
+                batch_index,
+                result.snapshot_id or "immediate",
+                result.poll_duration_seconds,
+                result.parse_mode,
+                len(result.rows),
+                result.raw_status,
+            )
+
+        jobs = self._dedupe_jobs(all_jobs)
+        self.source_metadata = {
+            "adaptive_search_enabled": True,
+            "adaptive_search_queries_run": len(search_inputs),
+            "adaptive_search_raw_jobs": len(all_rows),
+            "adaptive_search_unique_jobs": len(jobs),
+        }
+        self.logger.info(
+            "Adaptive Bright Data LinkedIn queries=%s raw_rows=%s unique_jobs=%s",
+            len(search_inputs),
+            len(all_rows),
+            len(jobs),
+        )
+        self._run_cache[cache_key] = jobs
+        self._metadata_cache[cache_key] = dict(self.source_metadata)
         return list(jobs)
 
     def _fetch_rows(
@@ -80,6 +168,7 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
         dataset_id: str,
         queries: list[str],
         time_range: str,
+        search_inputs: list[LinkedInSearchInput] | None = None,
     ) -> BrightDataLinkedInResult:
         request_timeout = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_JOBS_TIMEOUT", 120)
         snapshot_timeout = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_SNAPSHOT_TIMEOUT_SECONDS", 600)
@@ -95,13 +184,14 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
             api_key=api_key,
             dataset_id=dataset_id,
             queries=queries,
+            search_inputs=search_inputs,
             time_range=time_range,
             request_timeout_seconds=request_timeout,
             snapshot_timeout_seconds=snapshot_timeout,
             poll_interval_seconds=poll_interval,
         )
 
-    def _to_jobs(self, rows: list[dict[str, Any]]) -> list[JobPosting]:
+    def _to_jobs(self, rows: list[dict[str, Any]], adaptive: bool = False) -> list[JobPosting]:
         jobs: list[JobPosting] = []
         seen: set[str] = set()
         for row in rows:
@@ -128,12 +218,24 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
                     work_mode=infer_work_mode(location, text),
                     employment_type=infer_employment_type(f"{employment} {summary}"),
                     posted_at=posted_at,
-                    source="BrightData:LinkedInJobs",
+                    source="BrightData:LinkedInJobs:Adaptive" if adaptive else "BrightData:LinkedInJobs",
                     apply_link=apply_link,
                     description=summary,
                 )
             )
         return jobs
+
+    @staticmethod
+    def _dedupe_jobs(jobs: list[JobPosting]) -> list[JobPosting]:
+        seen: set[str] = set()
+        deduped: list[JobPosting] = []
+        for job in jobs:
+            key = normalize_space(f"{job.company}|{job.title}|{job.location}|{job.apply_link}").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(job)
+        return deduped
 
     def _posted_at(self, row: dict[str, Any]) -> datetime | None:
         value = first_nonempty(row.get("job_posted_date"), row.get("job_posted_time"), row.get("posted_at"))
@@ -172,3 +274,7 @@ def _leading_int(text: str, default: int) -> int:
         return int(token)
     except ValueError:
         return default
+
+
+def _batches(items: list[LinkedInSearchInput], size: int) -> list[list[LinkedInSearchInput]]:
+    return [items[index : index + size] for index in range(0, len(items), size)]

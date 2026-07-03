@@ -7,6 +7,7 @@ from typing import Any
 
 import requests
 
+from .adaptive_search import LinkedInSearchInput
 from .utils import first_nonempty, normalize_space
 
 
@@ -40,22 +41,27 @@ def submit_linkedin_jobs_snapshot(
     *,
     api_key: str,
     dataset_id: str,
-    queries: list[str],
+    queries: list[str] | None = None,
+    search_inputs: list[LinkedInSearchInput] | None = None,
     time_range: str,
     request_timeout_seconds: int,
     snapshot_timeout_seconds: int,
     poll_interval_seconds: int,
 ) -> BrightDataLinkedInResult:
+    inputs = search_inputs or [
+        LinkedInSearchInput(keyword=query, location="United States", time_range=time_range)
+        for query in (queries or [])
+    ]
     payload = {
         "input": [
             {
-                "keyword": query,
-                "location": "United States",
+                "keyword": item.keyword,
+                "location": item.location,
                 "country": "US",
-                "time_range": time_range,
+                "time_range": item.time_range or time_range,
                 "selective_search": True,
             }
-            for query in queries
+            for item in inputs
         ]
     }
     response = requests.post(

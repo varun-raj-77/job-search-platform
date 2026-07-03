@@ -34,6 +34,13 @@ class FilterStats:
     aggregator_excluded_count: int = 0
     low_quality_filler_count: int = 0
     final_visible_jobs_count: int = 0
+    removed_by_quality_engine: int = 0
+    demoted_by_quality_engine: int = 0
+    quality_good: int = 0
+    quality_risky: int = 0
+    quality_reject: int = 0
+    quality_removed_categories: dict[str, int] = field(default_factory=dict)
+    quality_hidden_reasons: dict[int, str] = field(default_factory=dict)
     reason_if_under_60: str = ""
     career_pages_indexed: int = 0
     career_pages_crawled: int = 0
@@ -42,6 +49,12 @@ class FilterStats:
     opt_counts: dict[str, int] | None = None
     match_counts: dict[str, int] | None = None
     rejection_reason_counts: dict[str, int] = field(default_factory=dict)
+    adaptive_search_enabled: bool = False
+    adaptive_search_queries_run: int = 0
+    adaptive_search_raw_jobs: int = 0
+    adaptive_search_unique_jobs: int = 0
+    adaptive_search_new_jobs: int = 0
+    adaptive_search_apply_maybe: int = 0
     bucket_summary: BucketSummary = field(default_factory=BucketSummary)
 
     def record_rejection(self, reason: str) -> None:
@@ -75,7 +88,7 @@ class FilterStats:
         data = {
             key: value
             for key, value in self.__dict__.items()
-            if key != "bucket_summary"
+            if key not in {"bucket_summary", "quality_hidden_reasons"}
         }
         data["bucket_summary"] = self.bucket_summary.as_dict()
         return data
@@ -122,6 +135,12 @@ class RunSummary:
     aggregator_excluded_count: int = 0
     low_quality_filler_count: int = 0
     final_visible_jobs_count: int = 0
+    removed_by_quality_engine: int = 0
+    demoted_by_quality_engine: int = 0
+    quality_good: int = 0
+    quality_risky: int = 0
+    quality_reject: int = 0
+    quality_removed_categories: dict[str, int] = field(default_factory=dict)
     reason_if_under_60: str = ""
     discovery_urls_found: int = 0
     discovery_urls_parsed: int = 0
@@ -158,19 +177,50 @@ class RunSummary:
     opt_medium_count: int = 0
     opt_low_count: int = 0
     opt_reject_count: int = 0
+    adaptive_search_enabled: bool = False
+    adaptive_search_queries_run: int = 0
+    adaptive_search_raw_jobs: int = 0
+    adaptive_search_unique_jobs: int = 0
+    adaptive_search_new_jobs: int = 0
+    adaptive_search_apply_maybe: int = 0
+    rolling_windows_evaluated: list[str] = field(default_factory=list)
+    rolling_window_used: str = ""
+    jobs_from_24h: int = 0
+    jobs_from_48h: int = 0
+    jobs_from_7d: int = 0
+    average_job_age_hours: float = 0.0
+    reason_if_under_limit: str = ""
     discovery_report: DiscoveryReport | None = None
 
     def lines(self) -> list[str]:
         lines = [
             "Final run summary:",
             f"  Search window used: {self.window_label}",
+            f"  Rolling windows evaluated: {', '.join(self.rolling_windows_evaluated or [self.window_label])}",
             f"  Final jobs exported: {self.final_jobs_exported}",
+            f"  Quality Good/Risky/Reject: {self.quality_good}/{self.quality_risky}/{self.quality_reject}",
+            f"  New jobs: {self.new_jobs_exported}",
+            f"  Seen-unapplied jobs: {self.seen_unapplied_exported}",
+            f"  Jobs from 24h: {self.jobs_from_24h}",
+            f"  Jobs from 48h: {self.jobs_from_48h}",
+            f"  Jobs from 7d: {self.jobs_from_7d}",
+            f"  Average job age: {self.average_job_age_hours:.1f} hours",
             f"  Remote count: {self.remote_count}",
             f"  Hybrid count: {self.hybrid_count}",
             f"  Onsite count: {self.onsite_count}",
             f"  Full-time count: {self.full_time_count}",
             f"  Contract count: {self.contract_count}",
         ]
+        if self.adaptive_search_enabled:
+            lines.append(
+                "  Adaptive search: "
+                f"{self.adaptive_search_queries_run} queries, "
+                f"{self.adaptive_search_raw_jobs} raw, "
+                f"{self.adaptive_search_unique_jobs} unique, "
+                f"{self.adaptive_search_apply_maybe} visible Apply/Maybe"
+            )
+        if self.reason_if_under_limit:
+            lines.append(f"  Reason if under limit: {self.reason_if_under_limit}")
         if self.booster_message:
             lines.append(f"  Note: {self.booster_message}")
         return lines
