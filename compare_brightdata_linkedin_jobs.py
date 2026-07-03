@@ -3,19 +3,20 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import time
 from pathlib import Path
 from typing import Any
 
 import requests
 
+from job_collector.brightdata_linkedin_client import (
+    DATASET_ID,
+    SCRAPE_ENDPOINT,
+    fetch_linkedin_jobs_snapshot,
+    parse_records as shared_parse_records,
+    submit_linkedin_jobs_snapshot,
+)
 from job_collector.config import load_env
 
-
-DATASET_ID = "gd_lpfll7v5hcqtkxl6l"
-SCRAPE_ENDPOINT = "https://api.brightdata.com/datasets/v3/scrape"
-PROGRESS_ENDPOINT = "https://api.brightdata.com/datasets/v3/progress/{snapshot_id}"
-SNAPSHOT_ENDPOINT = "https://api.brightdata.com/datasets/v3/snapshot/{snapshot_id}"
 
 CSV_COLUMNS = [
     "Job Title",
@@ -88,23 +89,6 @@ def run_one_query(
     *,
     diagnostic: bool = False,
 ) -> tuple[list[dict[str, Any]], str, dict[str, str]]:
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {
-        "input": [
-            {
-                "keyword": "Frontend Developer",
-                "location": "United States",
-                "country": "US",
-                "time_range": "Past 24 hours",
-                "job_type": "",
-                "experience_level": "",
-                "remote": "",
-                "company": "",
-                "selective_search": True,
-                "location_radius": "",
-            }
-        ]
-    }
     if diagnostic:
         endpoint = (
             f"{SCRAPE_ENDPOINT}?dataset_id={DATASET_ID}"
@@ -112,113 +96,53 @@ def run_one_query(
         )
         print(f"request endpoint used: {endpoint}")
         print("request payload without API key:")
-        print(json.dumps(payload, indent=2))
+        print(
+            json.dumps(
+                {
+                    "input": [
+                        {
+                            "keyword": "Frontend Developer",
+                            "location": "United States",
+                            "country": "US",
+                            "time_range": "Past 24 hours",
+                            "selective_search": True,
+                        }
+                    ]
+                },
+                indent=2,
+            )
+        )
         print("required fields according to docs:")
         print("- Query params: dataset_id=gd_lpfll7v5hcqtkxl6l, type=discover_new, discover_by=keyword")
         print("- Body: input array; location is marked required; keyword/country/time_range/job_type/experience_level/remote/company/selective_search/location_radius are supported fields")
         print('likely 400 field before response body: time_range="Past 24 hours" is not shown in the docs example; docs example uses "Past month"')
 
-    response = requests.post(
-        SCRAPE_ENDPOINT,
-        params={
-            "dataset_id": DATASET_ID,
-            "type": "discover_new",
-            "discover_by": "keyword",
-            "include_errors": "true",
-        },
-        headers=headers,
-        json=payload,
-        timeout=timeout,
+    result = submit_linkedin_jobs_snapshot(
+        api_key=api_key,
+        dataset_id=DATASET_ID,
+        queries=["Frontend Developer"],
+        time_range="Past 24 hours",
+        request_timeout_seconds=timeout,
+        snapshot_timeout_seconds=poll_seconds,
+        poll_interval_seconds=5,
     )
-    if diagnostic and response.status_code >= 400:
-        print("full response body:")
-        print(response.text)
-    response.raise_for_status()
-    headers_seen = dict(response.headers)
-    rows, status = parse_records(response.text)
-    if status in {"immediate_rows", "ndjson_rows"}:
-        return rows, status, headers_seen
-    data = rows[0] if rows else None
-    if isinstance(data, dict):
-        snapshot_id = first_text(data.get("snapshot_id"), data.get("snapshot"), data.get("id"))
-        if snapshot_id:
-            snapshot_rows, snapshot_status, snapshot_headers = fetch_snapshot(api_key, snapshot_id, timeout, poll_seconds)
-            headers_seen.update(snapshot_headers)
-            return snapshot_rows, f"snapshot:{snapshot_status}:{snapshot_id}", headers_seen
-    return rows, status, headers_seen
+    return result.rows, result.raw_status, result.headers
 
 
 def fetch_snapshot(api_key: str, snapshot_id: str, timeout: int, poll_seconds: int) -> tuple[list[dict[str, Any]], str, dict[str, str]]:
-    headers = {"Authorization": f"Bearer {api_key}"}
-    deadline = time.time() + poll_seconds
-    last_status = "unknown"
-    headers_seen: dict[str, str] = {}
-    ready = False
-    while time.time() < deadline:
-        progress_response = requests.get(PROGRESS_ENDPOINT.format(snapshot_id=snapshot_id), headers=headers, timeout=timeout)
-        progress_response.raise_for_status()
-        headers_seen.update(dict(progress_response.headers))
-        progress = progress_response.json()
-        last_status = first_text(
-            progress.get("status") if isinstance(progress, dict) else "",
-            progress.get("state") if isinstance(progress, dict) else "",
-        )
-        if last_status.lower() in {"ready", "done", "completed", "success"}:
-            ready = True
-            break
-        if last_status.lower() in {"failed", "error", "canceled", "cancelled"}:
-            return [], last_status, headers_seen
-        time.sleep(5)
-
-    if not ready:
-        return [], f"{last_status}:not_ready", headers_seen
-
-    snapshot_response = requests.get(
-        SNAPSHOT_ENDPOINT.format(snapshot_id=snapshot_id),
-        params={"format": "json"},
-        headers=headers,
-        timeout=timeout,
+    result = fetch_linkedin_jobs_snapshot(
+        api_key=api_key,
+        snapshot_id=snapshot_id,
+        request_timeout_seconds=timeout,
+        snapshot_timeout_seconds=poll_seconds,
+        poll_interval_seconds=5,
     )
-    snapshot_response.raise_for_status()
-    headers_seen.update(dict(snapshot_response.headers))
-    rows, parse_status = parse_records(snapshot_response.text)
-    return rows, f"{last_status}:{parse_status}", headers_seen
+    return result.rows, result.raw_status, result.headers
 
 
 def parse_records(text: str) -> tuple[list[dict[str, Any]], str]:
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        records: list[dict[str, Any]] = []
-        for line in text.splitlines():
-            cleaned = line.strip()
-            if not cleaned:
-                continue
-            try:
-                item = json.loads(cleaned)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict):
-                records.extend(_rows_from_dict(item))
-            elif isinstance(item, list):
-                records.extend(row for row in item if isinstance(row, dict))
-        return records, "ndjson_rows" if records else "unparseable_response"
-
-    if isinstance(data, list):
-        return [row for row in data if isinstance(row, dict)], "immediate_rows"
-    if isinstance(data, dict):
-        rows = _rows_from_dict(data)
-        return rows if rows else [data], "immediate_data_rows" if rows else "immediate_object"
-    return [], f"unexpected_response:{type(data).__name__}"
-
-
-def _rows_from_dict(data: dict[str, Any]) -> list[dict[str, Any]]:
-    rows = data.get("data") or data.get("results") or data.get("items")
-    if isinstance(rows, list):
-        return [row for row in rows if isinstance(row, dict)]
-    if data.get("job_title") or data.get("company_name") or data.get("url"):
-        return [data]
-    return []
+    rows, _parse_mode, status = shared_parse_records(text)
+    return rows, status
 
 
 def to_csv_row(row: dict[str, Any], raw_status: str) -> dict[str, str]:

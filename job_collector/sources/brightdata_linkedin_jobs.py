@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import json
-import time
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
-import requests
-
+from job_collector.brightdata_linkedin_client import (
+    DATASET_ID,
+    BrightDataLinkedInResult,
+    submit_linkedin_jobs_snapshot,
+)
 from job_collector.config import env_int
 from job_collector.filters import infer_employment_type, infer_work_mode
 from job_collector.models import JobPosting
@@ -14,11 +15,6 @@ from job_collector.utils import first_nonempty, flatten_text, normalize_space, p
 
 from .base import SourceAdapter
 
-
-DATASET_ID = "gd_lpfll7v5hcqtkxl6l"
-SCRAPE_ENDPOINT = "https://api.brightdata.com/datasets/v3/scrape"
-PROGRESS_ENDPOINT = "https://api.brightdata.com/datasets/v3/progress/{snapshot_id}"
-SNAPSHOT_ENDPOINT = "https://api.brightdata.com/datasets/v3/snapshot/{snapshot_id}"
 
 DEFAULT_QUERIES = [
     "Frontend Developer",
@@ -37,7 +33,7 @@ DEFAULT_QUERIES = [
 class BrightDataLinkedInJobsAdapter(SourceAdapter):
     name = "brightdata_linkedin_jobs"
 
-    _run_cache: ClassVar[dict[tuple[str, int], list[JobPosting]]] = {}
+    _run_cache: ClassVar[dict[tuple[str, str, int], list[JobPosting]]] = {}
 
     def collect(self, since: datetime, limit: int) -> list[JobPosting]:
         if self.context.env.get("ENABLE_BRIGHTDATA_LINKEDIN_JOBS", "true").strip().lower() in {"0", "false", "no"}:
@@ -54,17 +50,26 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
         max_queries = max(1, env_int(self.context.env, "BRIGHTDATA_LINKEDIN_JOBS_MAX_QUERIES", len(queries)))
         queries = queries[:max_queries]
         time_range = self._time_range(since)
-        cache_key = ("daily_linkedin_jobs", len(queries))
+        cache_key = ("daily_linkedin_jobs", time_range, len(queries))
         if cache_key in self._run_cache:
             return list(self._run_cache[cache_key])
 
-        rows = self._fetch_rows(
+        result = self._fetch_rows(
             api_key=api_key,
             dataset_id=dataset_id,
             queries=queries,
             time_range=time_range,
         )
-        jobs = self._to_jobs(rows)
+        jobs = self._to_jobs(result.rows)
+        self.logger.info(
+            "Bright Data LinkedIn snapshot_id=%s poll_duration=%ss parse_mode=%s raw_rows=%s jobs=%s status=%s",
+            result.snapshot_id or "immediate",
+            result.poll_duration_seconds,
+            result.parse_mode,
+            len(result.rows),
+            len(jobs),
+            result.raw_status,
+        )
         self._run_cache[cache_key] = jobs
         return list(jobs)
 
@@ -75,78 +80,26 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
         dataset_id: str,
         queries: list[str],
         time_range: str,
-    ) -> list[dict[str, Any]]:
-        timeout = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_JOBS_TIMEOUT", 120)
-        poll_seconds = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_JOBS_POLL_SECONDS", 300)
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        payload = {
-            "input": [
-                {
-                    "keyword": query,
-                    "location": "United States",
-                    "country": "US",
-                    "time_range": time_range,
-                    "selective_search": True,
-                }
-                for query in queries
-            ]
-        }
-        response = requests.post(
-            SCRAPE_ENDPOINT,
-            params={
-                "dataset_id": dataset_id,
-                "type": "discover_new",
-                "discover_by": "keyword",
-                "include_errors": "true",
-            },
-            headers=headers,
-            json=payload,
-            timeout=timeout,
+    ) -> BrightDataLinkedInResult:
+        request_timeout = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_JOBS_TIMEOUT", 120)
+        snapshot_timeout = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_SNAPSHOT_TIMEOUT_SECONDS", 600)
+        poll_interval = env_int(self.context.env, "BRIGHTDATA_LINKEDIN_POLL_INTERVAL_SECONDS", 15)
+        self.logger.info(
+            "Submitting Bright Data LinkedIn snapshot: queries=%s time_range=%s timeout=%ss poll_interval=%ss",
+            len(queries),
+            time_range,
+            snapshot_timeout,
+            poll_interval,
         )
-        response.raise_for_status()
-        rows, status = self._parse_records(response.text)
-        if status in {"immediate_rows", "ndjson_rows"}:
-            return rows
-
-        snapshot_id = self._snapshot_id(rows)
-        if not snapshot_id:
-            return rows
-        return self._fetch_snapshot(api_key, snapshot_id, timeout, poll_seconds)
-
-    def _fetch_snapshot(self, api_key: str, snapshot_id: str, timeout: int, poll_seconds: int) -> list[dict[str, Any]]:
-        headers = {"Authorization": f"Bearer {api_key}"}
-        deadline = time.time() + poll_seconds
-        last_status = "unknown"
-        while time.time() < deadline:
-            progress_response = requests.get(
-                PROGRESS_ENDPOINT.format(snapshot_id=snapshot_id),
-                headers=headers,
-                timeout=timeout,
-            )
-            progress_response.raise_for_status()
-            progress = progress_response.json()
-            last_status = normalize_space(
-                progress.get("status") if isinstance(progress, dict) else ""
-            ).lower()
-            if last_status in {"ready", "done", "completed", "success"}:
-                break
-            if last_status in {"failed", "error", "canceled", "cancelled"}:
-                self.logger.warning("Bright Data LinkedIn snapshot failed: %s", last_status)
-                return []
-            time.sleep(5)
-        else:
-            self.logger.warning("Bright Data LinkedIn snapshot not ready after %s seconds: %s", poll_seconds, last_status)
-            return []
-
-        snapshot_response = requests.get(
-            SNAPSHOT_ENDPOINT.format(snapshot_id=snapshot_id),
-            params={"format": "json"},
-            headers=headers,
-            timeout=timeout,
+        return submit_linkedin_jobs_snapshot(
+            api_key=api_key,
+            dataset_id=dataset_id,
+            queries=queries,
+            time_range=time_range,
+            request_timeout_seconds=request_timeout,
+            snapshot_timeout_seconds=snapshot_timeout,
+            poll_interval_seconds=poll_interval,
         )
-        snapshot_response.raise_for_status()
-        rows, _status = self._parse_records(snapshot_response.text)
-        return rows
 
     def _to_jobs(self, rows: list[dict[str, Any]]) -> list[JobPosting]:
         jobs: list[JobPosting] = []
@@ -211,48 +164,6 @@ class BrightDataLinkedInJobsAdapter(SourceAdapter):
         if age <= timedelta(days=8):
             return "Past week"
         return "Past month"
-
-    @staticmethod
-    def _snapshot_id(rows: list[dict[str, Any]]) -> str:
-        if not rows:
-            return ""
-        row = rows[0]
-        return first_nonempty(row.get("snapshot_id"), row.get("snapshot"), row.get("id"))
-
-    @classmethod
-    def _parse_records(cls, text: str) -> tuple[list[dict[str, Any]], str]:
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            records: list[dict[str, Any]] = []
-            for line in text.splitlines():
-                cleaned = line.strip()
-                if not cleaned:
-                    continue
-                try:
-                    item = json.loads(cleaned)
-                except json.JSONDecodeError:
-                    continue
-                records.extend(cls._rows_from_any(item))
-            return records, "ndjson_rows" if records else "unparseable_response"
-
-        records = cls._rows_from_any(data)
-        if isinstance(data, list):
-            return records, "immediate_rows"
-        return records if records else ([data] if isinstance(data, dict) else []), "immediate_object"
-
-    @classmethod
-    def _rows_from_any(cls, data: Any) -> list[dict[str, Any]]:
-        if isinstance(data, list):
-            return [row for row in data if isinstance(row, dict)]
-        if not isinstance(data, dict):
-            return []
-        rows = data.get("data") or data.get("results") or data.get("items")
-        if isinstance(rows, list):
-            return [row for row in rows if isinstance(row, dict)]
-        if data.get("job_title") or data.get("company_name") or data.get("url"):
-            return [data]
-        return []
 
 
 def _leading_int(text: str, default: int) -> int:

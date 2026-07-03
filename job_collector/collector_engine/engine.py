@@ -209,6 +209,7 @@ class JobCollectorEngine:
         adapters = build_adapters(self.context, sources, self.settings.source_toggles)
         all_jobs: list[JobPosting] = []
         discovery_report = DiscoveryReport()
+        source_failures: dict[str, str] = {}
 
         self.logger.info("Searching %s source(s) since %s", len(adapters), since.date().isoformat())
         with ThreadPoolExecutor(max_workers=min(len(adapters), 6) or 1) as executor:
@@ -220,6 +221,7 @@ class JobCollectorEngine:
                     self.logger.info("%s returned %s raw posting(s)", source_name, len(source_jobs))
                     all_jobs.extend(source_jobs)
                 except Exception as exc:
+                    source_failures[source_name] = str(exc)
                     self.logger.warning("%s failed: %s", source_name, exc)
 
         try:
@@ -229,6 +231,9 @@ class JobCollectorEngine:
         except Exception as exc:
             discovery_report.provider_failures["discovery"] = str(exc)
             self.logger.warning("discovery failed: %s", exc)
+
+        if source_failures:
+            discovery_report.provider_failures.update(source_failures)
 
         return all_jobs, discovery_report
 

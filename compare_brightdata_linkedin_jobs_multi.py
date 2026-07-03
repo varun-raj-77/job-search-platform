@@ -11,13 +11,12 @@ from urllib.parse import urlparse, urlunparse
 
 import requests
 
+from job_collector.brightdata_linkedin_client import submit_linkedin_jobs_snapshot
 from compare_brightdata_linkedin_jobs import (
     DATASET_ID,
-    SCRAPE_ENDPOINT,
     cost_text,
     fetch_snapshot,
     first_text,
-    parse_records,
 )
 from job_collector.config import load_env
 from job_collector.filters import infer_employment_type, infer_work_mode
@@ -119,40 +118,16 @@ def main() -> int:
 
 
 def run_multi_query(api_key: str, timeout: int, poll_seconds: int) -> tuple[list[dict[str, Any]], str, dict[str, str]]:
-    payload = {
-        "input": [
-            {
-                "keyword": query,
-                "location": "United States",
-                "country": "US",
-                "time_range": "Past 24 hours",
-                "selective_search": True,
-            }
-            for query in QUERIES
-        ]
-    }
-    response = requests.post(
-        SCRAPE_ENDPOINT,
-        params={
-            "dataset_id": DATASET_ID,
-            "type": "discover_new",
-            "discover_by": "keyword",
-            "include_errors": "true",
-        },
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=payload,
-        timeout=timeout,
+    result = submit_linkedin_jobs_snapshot(
+        api_key=api_key,
+        dataset_id=DATASET_ID,
+        queries=QUERIES,
+        time_range="Past 24 hours",
+        request_timeout_seconds=timeout,
+        snapshot_timeout_seconds=poll_seconds,
+        poll_interval_seconds=5,
     )
-    response.raise_for_status()
-    headers = dict(response.headers)
-    records, status = parse_records(response.text)
-    if status in {"immediate_object", "immediate_data_rows"} and records:
-        snapshot_id = first_text(records[0].get("snapshot_id"), records[0].get("snapshot"), records[0].get("id"))
-        if snapshot_id:
-            snapshot_records, snapshot_status, snapshot_headers = fetch_snapshot(api_key, snapshot_id, timeout, poll_seconds)
-            headers.update(snapshot_headers)
-            return snapshot_records, f"snapshot:{snapshot_status}:{snapshot_id}", headers
-    return records, status, headers
+    return result.rows, result.raw_status, result.headers
 
 
 def build_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
