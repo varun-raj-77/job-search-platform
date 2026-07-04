@@ -619,6 +619,11 @@ class AIDecisionEngine:
             adaptive_search_unique_jobs=stats.adaptive_search_unique_jobs,
             adaptive_search_new_jobs=stats.adaptive_search_new_jobs,
             adaptive_search_apply_maybe=stats.adaptive_search_apply_maybe,
+            ats_quality_gate_raw_rows=stats.ats_quality_gate_raw_rows,
+            ats_quality_gate_removed_rows=stats.ats_quality_gate_removed_rows,
+            ats_quality_gate_retained_rows=stats.ats_quality_gate_retained_rows,
+            ats_quality_gate_removed_by_reason=stats.ats_quality_gate_removed_by_reason,
+            ats_quality_gate_by_source=stats.ats_quality_gate_by_source,
             discovery_report=discovery_report,
         )
 
@@ -645,6 +650,17 @@ class AIDecisionEngine:
             if "brightdata:linkedinjobs:adaptive" in match.job.source.lower()
             and match.decision in {"Apply", "Maybe"}
         )
+        if summary.ats_quality_gate_by_source:
+            for entry in summary.ats_quality_gate_by_source.values():
+                if isinstance(entry, dict):
+                    entry["visible_jobs_retained"] = 0
+            for match in ranked_matches:
+                if "linkedin" in match.job.source.lower() or "linkedin.com" in match.job.apply_link.lower():
+                    continue
+                src = match.job.source.split(":", 1)[0] if ":" in match.job.source else (match.job.source or "Unknown")
+                entry = summary.ats_quality_gate_by_source.get(src)
+                if isinstance(entry, dict):
+                    entry["visible_jobs_retained"] = int(entry.get("visible_jobs_retained") or 0) + 1
 
     @staticmethod
     def _attach_rolling_counts(summary: RunSummary, ranked_matches: list, limit: int) -> None:
@@ -742,6 +758,11 @@ class AIDecisionEngine:
             "adaptive_search_unique_jobs": summary.adaptive_search_unique_jobs,
             "adaptive_search_new_jobs": summary.adaptive_search_new_jobs,
             "adaptive_search_apply_maybe": summary.adaptive_search_apply_maybe,
+            "ats_quality_gate_raw_rows": summary.ats_quality_gate_raw_rows,
+            "ats_quality_gate_removed_rows": summary.ats_quality_gate_removed_rows,
+            "ats_quality_gate_retained_rows": summary.ats_quality_gate_retained_rows,
+            "ats_quality_gate_removed_by_reason": summary.ats_quality_gate_removed_by_reason,
+            "ats_quality_gate_by_source": summary.ats_quality_gate_by_source,
             "jobs_by_provider": summary.provider_counts or {},
             "employer_category_breakdown": summary.category_counts or {},
             "opt_practicality_breakdown": summary.opt_counts or {},

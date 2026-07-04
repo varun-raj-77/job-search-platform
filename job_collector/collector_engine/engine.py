@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
+from time import perf_counter
 from typing import Iterable
 
 from ..buckets import BUCKET_ORDER, UNCLASSIFIED, classify_job_bucket
@@ -10,7 +12,15 @@ from ..cache import SQLiteCache
 from ..career_index import refresh_career_index
 from ..config import DEFAULT_USER_AGENT, CollectorSettings, env_int
 from ..discovery import DiscoveryEngine, DiscoveryReport
-from ..filters import dedupe_key, evaluate_job
+from ..filters import (
+    contains_seniority_title,
+    dedupe_key,
+    evaluate_job,
+    has_hard_title_exclusion,
+    is_malformed_title,
+    location_looks_us,
+    role_matches,
+)
 from ..fuzzy_dedupe import is_fuzzy_duplicate
 from ..http import HttpClient
 from ..models import JobPosting
@@ -205,23 +215,24 @@ class JobCollectorEngine:
         since,
         limit: int,
         sources: Iterable[str] | None = None,
-    ) -> tuple[list[JobPosting], DiscoveryReport, dict[str, int | bool]]:
+    ) -> tuple[list[JobPosting], DiscoveryReport, dict[str, object]]:
         adapters = build_adapters(self.context, sources, self.settings.source_toggles)
         all_jobs: list[JobPosting] = []
         discovery_report = DiscoveryReport()
         source_failures: dict[str, str] = {}
-        source_metadata: dict[str, int | bool] = {}
+        source_metadata: dict[str, object] = {}
 
         self.logger.info("Searching %s source(s) since %s", len(adapters), since.date().isoformat())
         with ThreadPoolExecutor(max_workers=min(len(adapters), 6) or 1) as executor:
-            futures = {executor.submit(adapter.collect, since, limit): adapter for adapter in adapters}
+            futures = {executor.submit(self._collect_adapter, adapter, since, limit): adapter for adapter in adapters}
             for future in as_completed(futures):
                 adapter = futures[future]
                 source_name = adapter.name
                 try:
-                    source_jobs = future.result()
+                    source_jobs, runtime_seconds = future.result()
                     self.logger.info("%s returned %s raw posting(s)", source_name, len(source_jobs))
                     all_jobs.extend(source_jobs)
+                    self._merge_source_runtime_metadata(source_metadata, source_name, source_jobs, runtime_seconds)
                     metadata = getattr(adapter, "source_metadata", None)
                     if isinstance(metadata, dict):
                         for key, value in metadata.items():
@@ -246,18 +257,53 @@ class JobCollectorEngine:
 
         return all_jobs, discovery_report, source_metadata
 
+    @staticmethod
+    def _collect_adapter(adapter: SourceAdapter, since, limit: int) -> tuple[list[JobPosting], float]:
+        started = perf_counter()
+        jobs = adapter.collect(since, limit)
+        return jobs, round(perf_counter() - started, 3)
+
+    @staticmethod
+    def _merge_source_runtime_metadata(
+        source_metadata: dict[str, object],
+        source_name: str,
+        source_jobs: list[JobPosting],
+        runtime_seconds: float,
+    ) -> None:
+        by_source = source_metadata.setdefault("source_runtime_by_source", {})
+        if not isinstance(by_source, dict):
+            return
+        grouped = Counter(source_group(job) for job in source_jobs)
+        if not grouped:
+            grouped[source_name] = 0
+        for src, raw_count in grouped.items():
+            current = by_source.setdefault(
+                src,
+                {
+                    "adapter": source_name,
+                    "raw_rows": 0,
+                    "runtime_seconds": 0.0,
+                },
+            )
+            if not isinstance(current, dict):
+                continue
+            current["adapter"] = source_name
+            current["raw_rows"] = int(current.get("raw_rows") or 0) + int(raw_count)
+            current["runtime_seconds"] = round(float(current.get("runtime_seconds") or 0.0) + runtime_seconds, 3)
+
     def _normalize_dedupe(
         self,
         jobs: Iterable[JobPosting],
         since,
         history_keys: set[str],
-        source_metadata: dict[str, int | bool] | None = None,
+        source_metadata: dict[str, object] | None = None,
     ) -> tuple[list[JobPosting], FilterStats, list[dict[str, str]]]:
         raw_jobs = list(jobs)
         stats = FilterStats(total_found=len(raw_jobs))
+        raw_jobs, early_rejected_rows = self._apply_ats_quality_gates(raw_jobs, since, stats, source_metadata or {})
         deduped: dict[str, JobPosting] = {}
         deduped_values: list[JobPosting] = []
-        rejected_rows: list[dict[str, str]] = []
+        rejected_rows: list[dict[str, str]] = list(early_rejected_rows)
 
         for job in raw_jobs:
             eligible, reason = evaluate_job(
@@ -310,13 +356,108 @@ class JobCollectorEngine:
 
         final_jobs = list(deduped.values())
         self._attach_adaptive_stats(stats, final_jobs, source_metadata or {})
+        self._attach_ats_quality_gate_visible_counts(stats, final_jobs)
         return final_jobs, stats, rejected_rows
+
+    def _apply_ats_quality_gates(
+        self,
+        jobs: list[JobPosting],
+        since,
+        stats: FilterStats,
+        source_metadata: dict[str, object],
+    ) -> tuple[list[JobPosting], list[dict[str, str]]]:
+        retained: list[JobPosting] = []
+        rejected_rows: list[dict[str, str]] = []
+        source_stats: dict[str, dict[str, object]] = {}
+        removed_by_reason: Counter[str] = Counter()
+
+        for job in jobs:
+            if not is_ats_source(job):
+                retained.append(job)
+                continue
+
+            src = source_group(job)
+            entry = source_stats.setdefault(
+                src,
+                {
+                    "raw_rows": 0,
+                    "rows_removed_by_early_gate": 0,
+                    "rows_retained": 0,
+                    "visible_jobs_retained": 0,
+                    "runtime_seconds": 0.0,
+                    "removed_by_reason": {},
+                },
+            )
+            entry["raw_rows"] = int(entry["raw_rows"]) + 1
+            reason = self._ats_quality_gate_reason(job, since)
+            if reason:
+                entry["rows_removed_by_early_gate"] = int(entry["rows_removed_by_early_gate"]) + 1
+                reason_counts = dict(entry.get("removed_by_reason") or {})
+                reason_counts[reason] = int(reason_counts.get(reason, 0)) + 1
+                entry["removed_by_reason"] = reason_counts
+                removed_by_reason[reason] += 1
+                stats.bucket_summary.rejected[self._bucket_for_debug(job)] += 1
+                stats.record_rejection(reason)
+                rejected_rows.append(self._rejected_row(job, reason))
+                continue
+            entry["rows_retained"] = int(entry["rows_retained"]) + 1
+            retained.append(job)
+
+        runtime_by_source = source_metadata.get("source_runtime_by_source")
+        if isinstance(runtime_by_source, dict):
+            for src, entry in source_stats.items():
+                runtime_entry = runtime_by_source.get(src)
+                if isinstance(runtime_entry, dict):
+                    entry["runtime_seconds"] = float(runtime_entry.get("runtime_seconds") or 0.0)
+
+        stats.ats_quality_gate_raw_rows = sum(int(row["raw_rows"]) for row in source_stats.values())
+        stats.ats_quality_gate_removed_rows = sum(int(row["rows_removed_by_early_gate"]) for row in source_stats.values())
+        stats.ats_quality_gate_retained_rows = sum(int(row["rows_retained"]) for row in source_stats.values())
+        stats.ats_quality_gate_removed_by_reason = dict(removed_by_reason.most_common())
+        stats.ats_quality_gate_by_source = source_stats
+        return retained, rejected_rows
+
+    def _ats_quality_gate_reason(self, job: JobPosting, since) -> str:
+        if job.posted_at and job.posted_at < since:
+            return "early_ats_freshness"
+        if confidently_non_us_location(job.location):
+            return "early_ats_us_location"
+        title = job.title.strip()
+        if is_malformed_title(title):
+            return "early_ats_title_calibration"
+        lower_title = title.lower()
+        if is_generic_software_or_product_title(lower_title):
+            return ""
+        if has_hard_title_exclusion(title) or contains_seniority_title(title):
+            return "early_ats_title_calibration"
+        if title and job.description and not role_matches(title, job.description, (), self.settings.target_keywords):
+            return "early_ats_title_calibration"
+        return ""
+
+    @staticmethod
+    def _attach_ats_quality_gate_visible_counts(stats: FilterStats, final_jobs: list[JobPosting]) -> None:
+        if not stats.ats_quality_gate_by_source:
+            return
+        visible_counts = Counter(source_group(job) for job in final_jobs if is_ats_source(job))
+        for src, count in visible_counts.items():
+            entry = stats.ats_quality_gate_by_source.setdefault(
+                src,
+                {
+                    "raw_rows": 0,
+                    "rows_removed_by_early_gate": 0,
+                    "rows_retained": 0,
+                    "visible_jobs_retained": 0,
+                    "runtime_seconds": 0.0,
+                    "removed_by_reason": {},
+                },
+            )
+            entry["visible_jobs_retained"] = int(count)
 
     @staticmethod
     def _attach_adaptive_stats(
         stats: FilterStats,
         final_jobs: list[JobPosting],
-        source_metadata: dict[str, int | bool],
+        source_metadata: dict[str, object],
     ) -> None:
         stats.adaptive_search_enabled = bool(source_metadata.get("adaptive_search_enabled"))
         stats.adaptive_search_queries_run = int(source_metadata.get("adaptive_search_queries_run") or 0)
@@ -391,3 +532,65 @@ class JobCollectorEngine:
     @staticmethod
     def _career_pages_crawled(jobs: Iterable[JobPosting]) -> int:
         return len({job.source for job in jobs if job.source})
+
+
+def source_group(job: JobPosting) -> str:
+    src = job.source or ""
+    if src.startswith("BrightData:"):
+        return "BrightData"
+    return src.split(":", 1)[0] if ":" in src else (src or "Unknown")
+
+
+def is_ats_source(job: JobPosting) -> bool:
+    src = (job.source or "").lower()
+    link = (job.apply_link or "").lower()
+    return bool(src) and "brightdata:linkedinjobs" not in src and "linkedin.com/jobs" not in link
+
+
+def confidently_non_us_location(location: str) -> bool:
+    value = (location or "").strip()
+    if not value:
+        return False
+    lower = value.lower()
+    if lower in {"remote", "multiple locations", "various locations", "hybrid", "onsite"}:
+        return False
+    if location_looks_us(value):
+        return False
+    non_us_markers = [
+        "canada",
+        "europe",
+        "emea",
+        "apac",
+        "australia",
+        "india",
+        "united kingdom",
+        "uk",
+        "germany",
+        "france",
+        "netherlands",
+        "ireland",
+        "singapore",
+        "japan",
+        "brazil",
+        "mexico",
+        "spain",
+        "poland",
+    ]
+    if any(marker in lower for marker in non_us_markers):
+        return True
+    if "," in value and not any(token in lower for token in ("united states", "usa", "u.s.", " us")):
+        return True
+    return False
+
+
+def is_generic_software_or_product_title(title: str) -> bool:
+    value = title.lower()
+    generic = (
+        "software engineer" in value
+        or "software developer" in value
+        or "product engineer" in value
+    )
+    if not generic:
+        return False
+    strong_signals = ("frontend", "front-end", "react", "ui", "web", "javascript", "typescript", "full stack", "full-stack")
+    return not any(signal in value for signal in strong_signals)

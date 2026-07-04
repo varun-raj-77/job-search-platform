@@ -55,6 +55,11 @@ class FilterStats:
     adaptive_search_unique_jobs: int = 0
     adaptive_search_new_jobs: int = 0
     adaptive_search_apply_maybe: int = 0
+    ats_quality_gate_raw_rows: int = 0
+    ats_quality_gate_removed_rows: int = 0
+    ats_quality_gate_retained_rows: int = 0
+    ats_quality_gate_removed_by_reason: dict[str, int] = field(default_factory=dict)
+    ats_quality_gate_by_source: dict[str, dict[str, Any]] = field(default_factory=dict)
     bucket_summary: BucketSummary = field(default_factory=BucketSummary)
 
     def record_rejection(self, reason: str) -> None:
@@ -183,6 +188,11 @@ class RunSummary:
     adaptive_search_unique_jobs: int = 0
     adaptive_search_new_jobs: int = 0
     adaptive_search_apply_maybe: int = 0
+    ats_quality_gate_raw_rows: int = 0
+    ats_quality_gate_removed_rows: int = 0
+    ats_quality_gate_retained_rows: int = 0
+    ats_quality_gate_removed_by_reason: dict[str, int] = field(default_factory=dict)
+    ats_quality_gate_by_source: dict[str, dict[str, Any]] = field(default_factory=dict)
     rolling_windows_evaluated: list[str] = field(default_factory=list)
     rolling_window_used: str = ""
     jobs_from_24h: int = 0

@@ -1,0 +1,23 @@
+section,metric,before,after,delta,notes
+before_vs_after,Runtime,927.0,1079.7,152.7,Before wall-clock is the last retained/reportable pre-gate production baseline; exact per-source wall-clock was not persisted before 18B.
+before_vs_after,Raw jobs collected,11956,11210,-746.0,
+before_vs_after,Raw jobs entering Decision Engine,93,64,-29.0,Collector rows stored in SQLite before Decision Engine analysis.
+before_vs_after,Final visible jobs,24,31,7.0,
+before_vs_after,Apply,12,19,7.0,
+before_vs_after,Maybe,12,12,0.0,
+before_vs_after,Good,11,18,7.0,
+before_vs_after,Risky,13,13,0.0,
+before_vs_after,Reject,0,0,0.0,
+before_vs_after,LinkedIn contribution,19,23,4.0,
+before_vs_after,ATS contribution,5,8,3.0,
+before_vs_after,ATS rows processed,11580,11078,-502.0,
+before_vs_after,ATS rows removed early,0,10430,10430.0,New Phase 18B telemetry.
+before_vs_after,ATS rows retained,27,648,621.0,
+source_contribution,Source contribution,BrightData=19; Ashby=4; Greenhouse=1,Ashby:Elicit=1; Ashby:Factory=1; Ashby:LangChain=1; Ashby:Ramp=1; Ashby:fluidstack=2; Ashby:whoop=1; BrightData:LinkedInJobs:Adaptive=23; Greenhouse:robinhood=1,,Visible/exported source counts.
+provider_failures,Provider failures,not recorded in pre-gate summary,{},,Current post-gate run had no provider failures in run_summary.
+ats_gate_by_source,SmartRecruiters,not available before Phase 18B,raw=802; removed=795; retained=7; visible=0; runtime_seconds=46.874,,"{""early_ats_title_calibration"": 164, ""early_ats_us_location"": 573, ""early_ats_freshness"": 58}"
+ats_gate_by_source,Ashby,not available before Phase 18B,raw=2814; removed=2431; retained=383; visible=7; runtime_seconds=55.269,,"{""early_ats_title_calibration"": 2094, ""early_ats_us_location"": 337}"
+ats_gate_by_source,Greenhouse,not available before Phase 18B,raw=7462; removed=7204; retained=258; visible=1; runtime_seconds=66.882,,"{""early_ats_freshness"": 4599, ""early_ats_us_location"": 757, ""early_ats_title_calibration"": 1848}"
+ats_gate_reasons,early_ats_freshness,0,4657,4657,Rows moved from later rejection stages to early ATS post-fetch gate.
+ats_gate_reasons,early_ats_title_calibration,0,4106,4106,Rows moved from later rejection stages to early ATS post-fetch gate.
+ats_gate_reasons,early_ats_us_location,0,1667,1667,Rows moved from later rejection stages to early ATS post-fetch gate.
